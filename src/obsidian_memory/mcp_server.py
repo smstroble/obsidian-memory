@@ -12,6 +12,7 @@ except ImportError:  # mcp>=2.0 renamed FastMCP to MCPServer
 from obsidian_memory.config import Settings, load_settings
 from obsidian_memory.embeddings import Embedder
 from obsidian_memory.indexer import VaultIndexer
+from obsidian_memory.locking import file_lock, vault_lock_path
 from obsidian_memory.redactor import SecretBlockedError, assert_no_secrets_for_write, redact_text
 from obsidian_memory.staging import (
     append_staging_entry,
@@ -217,6 +218,7 @@ class MemoryTools:
             return unavailable
         assert self.settings.vault_root is not None
 
+        lock_file = vault_lock_path(self.settings.vault_root, self.settings.data_dir)
         try:
             entry = append_staging_entry(
                 vault_root=self.settings.vault_root,
@@ -225,11 +227,12 @@ class MemoryTools:
                 kind=kind,
                 target_note=target_note,
                 evidence=evidence,
+                lock_path=lock_file,
             )
             self.indexer.sync(full=False, update_vault_index=False)
         except SecretBlockedError as exc:
             return f"Blocked: {exc}"
-        except (VaultAccessError, ValueError, OSError) as exc:
+        except (VaultAccessError, ValueError, OSError, TimeoutError) as exc:
             return f"Error staging entry: {exc}"
 
         return (
@@ -269,58 +272,60 @@ class MemoryTools:
         except SecretBlockedError as exc:
             return f"Blocked: {exc}"
 
-        if mode == "overwrite":
-            final_text = content
-        elif mode == "replace_section":
-            if section is None or not section.strip():
-                return "Error: 'section' is required when mode='replace_section'."
-            if not target.is_file():
-                return f"Note not found: {path}"
-            try:
-                existing = target.read_text(encoding="utf-8", errors="replace")
-            except OSError as exc:
-                return f"Read error for {path}: {exc}"
-
-            fm_prefix, body = _split_frontmatter_prefix(existing)
-            body_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
-            span = _find_h2_section_span(body_lines, section)
-            if span is None:
-                return f"Section {section!r} not found in {path}."
-
-            start_idx, end_idx = span
-            new_body_norm = content.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
-            first_line = new_body_norm.split("\n", 1)[0] if new_body_norm else ""
-            first_h2 = _H2_RE.match(first_line)
-            if (
-                first_h2
-                and _clean_heading(first_h2.group(1) or "").casefold()
-                == _normalize_section_name(section)
-            ):
-                replacement_lines = new_body_norm.split("\n")
-            else:
-                replacement_lines = [body_lines[start_idx]]
-                if new_body_norm:
-                    replacement_lines.extend(new_body_norm.split("\n"))
-
-            before = body_lines[:start_idx]
-            after = body_lines[end_idx:]
-            if after and replacement_lines and replacement_lines[-1] != "" and after[0] != "":
-                replacement_lines.append("")
-
-            rebuilt_body = "\n".join(before + replacement_lines + after).rstrip("\n") + "\n"
-            final_text = fm_prefix + rebuilt_body
-        else:
-            return f"Error: unsupported write mode {mode!r}; expected 'overwrite' or 'replace_section'."
-
+        lock_file = vault_lock_path(self.settings.vault_root, self.settings.data_dir)
         try:
-            assert_no_secrets_for_write(final_text)
-        except SecretBlockedError as exc:
-            return f"Blocked: {exc}"
+            with file_lock(lock_file):
+                if mode == "overwrite":
+                    final_text = content
+                elif mode == "replace_section":
+                    if section is None or not section.strip():
+                        return "Error: 'section' is required when mode='replace_section'."
+                    if not target.is_file():
+                        return f"Note not found: {path}"
+                    try:
+                        existing = target.read_text(encoding="utf-8", errors="replace")
+                    except OSError as exc:
+                        return f"Read error for {path}: {exc}"
 
-        try:
-            atomic_write_text(target, final_text)
+                    fm_prefix, body = _split_frontmatter_prefix(existing)
+                    body_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+                    span = _find_h2_section_span(body_lines, section)
+                    if span is None:
+                        return f"Section {section!r} not found in {path}."
+
+                    start_idx, end_idx = span
+                    new_body_norm = content.replace("\r\n", "\n").replace("\r", "\n").strip("\n")
+                    first_line = new_body_norm.split("\n", 1)[0] if new_body_norm else ""
+                    first_h2 = _H2_RE.match(first_line)
+                    if (
+                        first_h2
+                        and _clean_heading(first_h2.group(1) or "").casefold()
+                        == _normalize_section_name(section)
+                    ):
+                        replacement_lines = new_body_norm.split("\n")
+                    else:
+                        replacement_lines = [body_lines[start_idx]]
+                        if new_body_norm:
+                            replacement_lines.extend(new_body_norm.split("\n"))
+
+                    before = body_lines[:start_idx]
+                    after = body_lines[end_idx:]
+                    if after and replacement_lines and replacement_lines[-1] != "" and after[0] != "":
+                        replacement_lines.append("")
+
+                    rebuilt_body = "\n".join(before + replacement_lines + after).rstrip("\n") + "\n"
+                    final_text = fm_prefix + rebuilt_body
+                else:
+                    return f"Error: unsupported write mode {mode!r}; expected 'overwrite' or 'replace_section'."
+
+                try:
+                    assert_no_secrets_for_write(final_text)
+                except SecretBlockedError as exc:
+                    return f"Blocked: {exc}"
+
+                atomic_write_text(target, final_text)
             stats = self.indexer.sync(full=False, update_vault_index=True)
-        except OSError as exc:
+        except (OSError, TimeoutError) as exc:
             return f"Write error for {path}: {exc}"
 
         return (
@@ -377,12 +382,16 @@ class MemoryTools:
         if files is None and entry_ids is None:
             return "Error: provide 'files' and/or 'entry_ids' to archive."
 
+        lock_file = vault_lock_path(self.settings.vault_root, self.settings.data_dir)
         try:
             result = archive_staging_entries(
-                self.settings.vault_root, files=files, entry_ids=entry_ids
+                self.settings.vault_root,
+                files=files,
+                entry_ids=entry_ids,
+                lock_path=lock_file,
             )
             self.indexer.sync(full=False, update_vault_index=False)
-        except (VaultAccessError, ValueError, OSError) as exc:
+        except (VaultAccessError, ValueError, OSError, TimeoutError) as exc:
             return f"Error archiving staging entries: {exc}"
 
         archived_files = ", ".join(result["archived_files"]) or "none"

@@ -15,6 +15,7 @@ import numpy as np
 from obsidian_memory.chunker import Chunk, NoteMeta, chunk_markdown
 from obsidian_memory.config import Settings
 from obsidian_memory.embeddings import Embedder, FastEmbedder
+from obsidian_memory.locking import file_lock, vault_lock_path
 from obsidian_memory.redactor import redact_text
 from obsidian_memory.vault import (
     VaultAccessError,
@@ -233,23 +234,25 @@ class VaultIndexer:
         vault_root = self._require_vault_root()
         queue_path = resolve_vault_path(vault_root, "Memory/Review Queue.md")
         joined_lines = "\n".join(alert_lines) + "\n"
-        if queue_path.exists():
-            existing = queue_path.read_text(encoding="utf-8", errors="replace")
-            if existing.strip():
-                prefix = existing if existing.endswith("\n") else (existing + "\n")
-                atomic_write_text(queue_path, prefix + joined_lines)
-                return
+        lock_file = vault_lock_path(vault_root, self.settings.data_dir)
+        with file_lock(lock_file):
+            if queue_path.exists():
+                existing = queue_path.read_text(encoding="utf-8", errors="replace")
+                if existing.strip():
+                    prefix = existing if existing.endswith("\n") else (existing + "\n")
+                    atomic_write_text(queue_path, prefix + joined_lines)
+                    return
 
-        header = render_frontmatter(
-            {
-                "type": "review_queue",
-                "domain": "memory",
-                "status": "active",
-                "updated": date.today(),
-            },
-            "\n# Review Queue\n\n",
-        )
-        atomic_write_text(queue_path, header + joined_lines)
+            header = render_frontmatter(
+                {
+                    "type": "review_queue",
+                    "domain": "memory",
+                    "status": "active",
+                    "updated": date.today(),
+                },
+                "\n# Review Queue\n\n",
+            )
+            atomic_write_text(queue_path, header + joined_lines)
 
     def sync(
         self,
