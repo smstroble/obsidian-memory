@@ -519,3 +519,65 @@ class TestSecretRedactor:
         redacted_twice, second_findings = redactor.redact_text(redacted)
         assert redacted_twice == redacted
         assert second_findings == []
+
+    @pytest.mark.parametrize(
+        ("sample", "secret_fragment"),
+        [
+            ("OPENAI_API_KEY=sk-proj-1234567890abcdef1234", "sk-proj-1234567890abcdef1234"),
+            ("ANTHROPIC_API_KEY=sk-ant-api03-1234567890abcdef", "sk-ant-api03-1234567890abcdef"),
+            ("GITHUB_TOKEN=ghp_1234567890abcdef1234567890", "ghp_1234567890abcdef1234567890"),
+            ("AWS_SECRET_ACCESS_KEY=wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY", "wJalrXUtnFEMI"),
+            ("DATABASE_PASSWORD=super_secret_db_password_99", "super_secret_db_password_99"),
+            ("CLOUDFLARE_API_TOKEN=cf_live_token_abcdef123456789", "cf_live_token_abcdef123456789"),
+            ("- **API Key:** `sk_live_1234567890abcdef`", "sk_live_1234567890abcdef"),
+            ("- **Password**: mySuperSecretPass123", "mySuperSecretPass123"),
+            ("password: hunter2", "hunter2"),
+            ("api_key: [REDACTED_actually_a_real_secret_123456", "actually_a_real_secret_123456"),
+            ("postgres://admin:SuperSecret1234@db.internal:5432/prod", "SuperSecret1234"),
+            ("Authorization: Basic dXNlcjpzdXBlcnNlY3JldA==", "dXNlcjpzdXBlcnNlY3JldA=="),
+            ("curl -u deploy:MySecretPass99 https://api.example.com", "MySecretPass99"),
+            ("cli --api-key super_secret_cli_key_99", "super_secret_cli_key_99"),
+            ("Standalone AWS key AKIAIOSFODNN7EXAMPLE in text", "AKIAIOSFODNN7EXAMPLE"),
+            ("Standalone GitHub token ghp_1234567890abcdef1234567890abcd", "ghp_1234567890abcdef1234567890abcd"),
+            ("Standalone Slack token xoxb-123456789012-abcdefghij", "xoxb-123456789012-abcdefghij"),
+        ],
+    )
+    def test_redacts_env_vars_markdown_provider_tokens_and_bypass_attempts(
+        self, sample: str, secret_fragment: str
+    ) -> None:
+        redacted, findings = redactor.redact_text(sample)
+        assert findings, f"Expected secret detection for: {sample}"
+        assert secret_fragment not in redacted
+        assert "[REDACTED:" in redacted
+        # Preview must never leak raw secret characters
+        for finding in findings:
+            assert secret_fragment[:4] not in finding.preview
+
+        # Redaction must remain idempotent
+        redacted_twice, second_findings = redactor.redact_text(redacted)
+        assert redacted_twice == redacted
+        assert second_findings == []
+
+        with pytest.raises(redactor.SecretBlockedError):
+            redactor.assert_no_secrets_for_write(sample)
+
+    def test_redacts_pgp_and_unclosed_pem_private_keys(self) -> None:
+        pgp = (
+            "-----BEGIN PGP PRIVATE KEY BLOCK-----\n"
+            "lQOYBGFakePGPKeyMaterialLineOne1234567890abcdef\n"
+            "-----END PGP PRIVATE KEY BLOCK-----\n"
+        )
+        unclosed = (
+            "-----BEGIN OPENSSH PRIVATE KEY-----\n"
+            "b3BlbnNzaC1rZXktdjEAAAAABG5vbmUAAAAEbm9uZQAAAAAAAAABAAAAMw==\n"
+        )
+        for sample in (pgp, unclosed):
+            redacted, findings = redactor.redact_text(sample)
+            assert len(findings) == 1
+            assert findings[0].kind == "pem_private_key"
+            assert "[REDACTED:pem_private_key]" in redacted
+            assert "FakePGP" not in redacted
+            assert "b3BlbnNza" not in redacted
+            with pytest.raises(redactor.SecretBlockedError):
+                redactor.assert_no_secrets_for_write(sample)
+

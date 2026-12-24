@@ -313,6 +313,11 @@ class MemoryTools:
             return f"Error: unsupported write mode {mode!r}; expected 'overwrite' or 'replace_section'."
 
         try:
+            assert_no_secrets_for_write(final_text)
+        except SecretBlockedError as exc:
+            return f"Blocked: {exc}"
+
+        try:
             atomic_write_text(target, final_text)
             stats = self.indexer.sync(full=False, update_vault_index=True)
         except OSError as exc:
@@ -347,12 +352,14 @@ class MemoryTools:
         lines = [f"Found {len(entries)} staging entry/entries:", ""]
         for entry in entries:
             target = entry.target_note or "unassigned"
+            safe_fact, _ = redact_text(entry.fact)
             line = (
                 f"- `{entry.entry_id}` [{entry.file_rel_path}] "
-                f"**{entry.domain}/{entry.kind}** ({target}, {entry.timestamp}): {entry.fact}"
+                f"**{entry.domain}/{entry.kind}** ({target}, {entry.timestamp}): {safe_fact}"
             )
             if entry.evidence:
-                line = f"{line} (Evidence: {entry.evidence})"
+                safe_evidence, _ = redact_text(entry.evidence)
+                line = f"{line} (Evidence: {safe_evidence})"
             lines.append(line)
         return "\n".join(lines)
 

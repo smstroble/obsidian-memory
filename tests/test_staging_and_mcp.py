@@ -489,3 +489,40 @@ def test_mcp_enforces_markdown_only_write_zones_and_read_caps(tmp_path: Path) ->
         "Memory/Review Queue.md", "# Review Queue\n\n- [ ] Item\n"
     )
 
+
+def test_memory_list_staging_redacts_manual_secrets(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    assert settings.vault_root is not None
+    raw_secret = "sk-proj-manualleaksecret1234567890"
+    _write_note(
+        settings.vault_root,
+        "Memory/Staging/2026-12-24.md",
+        (
+            "---\ntype: staging\ndomain: memory\nstatus: active\n---\n"
+            "# Staging (2026-12-24)\n\n"
+            f"- **engineering/fact** (unassigned): OPENAI_API_KEY={raw_secret} "
+            "| Evidence: Authorization: Bearer tok_manual_bearer_1234567890 "
+            "<!-- id:stg_20261224_100000_abcd | ts:2026-12-24T10:00:00+00:00 "
+            "| domain:engineering | kind:fact | target: -->\n"
+        ),
+    )
+
+    tools = MemoryTools(
+        settings=settings,
+        indexer=VaultIndexer(settings=settings, embedder=FakeEmbedder()),
+    )
+    listed = tools.memory_list_staging(include_processed=False)
+    assert raw_secret not in listed
+    assert "tok_manual_bearer_1234567890" not in listed
+    assert "[REDACTED:secret_assignment]" in listed
+    assert "[REDACTED:bearer_token]" in listed
+
+    # Secrets in domain are also blocked on write
+    blocked_domain = tools.memory_stage(
+        fact="Normal fact",
+        domain=f"OPENAI_API_KEY={raw_secret}",
+        kind="fact",
+    )
+    assert "blocked" in blocked_domain.lower()
+
+

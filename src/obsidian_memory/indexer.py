@@ -159,6 +159,7 @@ class VaultIndexer:
     def _delete_file_rows(self, conn: sqlite3.Connection, rel_path: str) -> None:
         self._delete_chunk_rows(conn, rel_path)
         conn.execute("DELETE FROM files WHERE rel_path = ?", (rel_path,))
+        conn.execute("DELETE FROM redaction_alerts WHERE rel_path = ?", (rel_path,))
 
     def _insert_file_and_chunks(
         self,
@@ -169,6 +170,7 @@ class VaultIndexer:
         meta: NoteMeta,
         chunks: list[Chunk],
         embeddings: np.ndarray,
+        current_alert_kinds: set[str],
         new_alert_kinds: list[str],
     ) -> None:
         self._delete_chunk_rows(conn, rel_path)
@@ -213,6 +215,14 @@ class VaultIndexer:
                 "INSERT INTO chunks_fts(rowid, heading, text) VALUES (?, ?, ?)",
                 (cursor.lastrowid, chunk.heading, chunk.text),
             )
+        if not current_alert_kinds:
+            conn.execute("DELETE FROM redaction_alerts WHERE rel_path = ?", (rel_path,))
+        else:
+            placeholders = ", ".join("?" for _ in current_alert_kinds)
+            conn.execute(
+                f"DELETE FROM redaction_alerts WHERE rel_path = ? AND kind NOT IN ({placeholders})",
+                [rel_path, *sorted(current_alert_kinds)],
+            )
         for kind in new_alert_kinds:
             conn.execute(
                 "INSERT OR IGNORE INTO redaction_alerts (rel_path, kind) VALUES (?, ?)",
@@ -241,7 +251,13 @@ class VaultIndexer:
         )
         atomic_write_text(queue_path, header + joined_lines)
 
-    def sync(self, full: bool = False, update_vault_index: bool = True) -> IndexStats:
+    def sync(
+        self,
+        full: bool = False,
+        update_vault_index: bool = True,
+        *,
+        best_effort_alerts: bool = False,
+    ) -> IndexStats:
         """Synchronize allowed vault markdown notes into SQLite FTS5 + vector storage."""
         vault_root = self._require_vault_root()
         resolved_root = vault_root.resolve()
@@ -292,6 +308,14 @@ class VaultIndexer:
                     continue
 
                 redacted_raw, findings = redact_text(raw)
+                current_alert_kinds = {finding.kind for finding in findings}
+                stale_keys = {
+                    key
+                    for key in seen_alerts
+                    if key[0] == rel_path and key[1] not in current_alert_kinds
+                }
+                seen_alerts -= stale_keys
+
                 new_alert_kinds: list[str] = []
                 for finding in findings:
                     alert_key = (rel_path, finding.kind)
@@ -324,6 +348,7 @@ class VaultIndexer:
                         meta=meta,
                         chunks=non_empty_chunks,
                         embeddings=embeddings,
+                        current_alert_kinds=current_alert_kinds,
                         new_alert_kinds=new_alert_kinds,
                     )
                 indexed_files += 1
@@ -340,7 +365,11 @@ class VaultIndexer:
             )
 
         if pending_alert_lines:
-            self._append_review_queue_alerts(pending_alert_lines, today_str)
+            try:
+                self._append_review_queue_alerts(pending_alert_lines, today_str)
+            except OSError:
+                if not best_effort_alerts:
+                    raise
 
         if update_vault_index:
             self.regenerate_vault_index()
@@ -447,7 +476,7 @@ class VaultIndexer:
             return []
 
         if auto_sync:
-            self.sync(full=False, update_vault_index=False)
+            self.sync(full=False, update_vault_index=False, best_effort_alerts=True)
 
         if not query or not query.strip():
             return []

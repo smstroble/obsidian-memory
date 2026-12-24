@@ -337,6 +337,30 @@ class TestVaultIndexer:
         queue_text_2 = review_queue_path.read_text(encoding="utf-8")
         assert queue_text_2 == queue_text_1
 
+        # Scrubbing the secret clears redaction_alerts so a future re-introduction alerts again
+        _write_note(
+            settings.vault_root,
+            "Engineering/Credentials.md",
+            "---\ndomain: engineering\n---\n# Credentials\n\nAll secrets moved to Restricted/.\n",
+        )
+        cleaned = indexer.sync()
+        assert cleaned.redaction_alerts == 0
+        with contextlib.closing(sqlite3.connect(settings.db_path)) as conn:
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM redaction_alerts WHERE rel_path = ?",
+                ("Engineering/Credentials.md",),
+            ).fetchone()[0]
+            assert remaining == 0
+
+        _write_note(
+            settings.vault_root,
+            "Engineering/Credentials.md",
+            "---\ndomain: engineering\n---\n# Credentials\n\nOPENAI_API_KEY=sk-proj-newsecretvalue1234567890\n",
+        )
+        reintroduced = indexer.sync()
+        assert reintroduced.redaction_alerts == 1
+
+
     def test_vault_index_regenerated_with_active_canonical_notes_only(
         self, tmp_path: Path
     ) -> None:

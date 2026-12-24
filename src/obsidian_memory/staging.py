@@ -167,11 +167,13 @@ def append_staging_entry(
         raise ValueError("Staging domain must be a non-empty string.")
 
     assert_no_secrets_for_write(fact)
+    assert_no_secrets_for_write(domain)
     if evidence is not None and evidence.strip():
         assert_no_secrets_for_write(evidence)
 
     clean_target: str | None = None
     if target_note is not None and target_note.strip():
+        assert_no_secrets_for_write(target_note)
         candidate_target = target_note.strip().replace("\\", "/")
         resolve_vault_path(vault_root, candidate_target)
         clean_target = candidate_target.replace("-->", "-- >")
