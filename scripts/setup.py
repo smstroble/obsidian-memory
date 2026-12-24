@@ -91,9 +91,10 @@ def build_automation_sidecar(
             (
                 f"Follow the memory-consolidation skill ({skill_path}) to process "
                 "all pending staged learnings in Obsidian, update canonical notes "
-                "safely, log any ambiguous contradictions to Memory/Review Queue.md, "
-                "refresh Memory/Core Profile.md if needed, archive processed entries, "
-                "and run memory_reindex with record_consolidation=True."
+                "safely, queue any proposed Memory/Core Profile.md updates, suspicious "
+                "entries, or ambiguous contradictions to Memory/Review Queue.md for "
+                "human review, archive processed entries, and run memory_reindex with "
+                "record_consolidation=True."
             ),
         ],
         "restart_policy": "always",
