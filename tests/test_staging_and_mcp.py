@@ -437,3 +437,55 @@ def test_mcp_tools_end_to_end_security_and_section_ops(tmp_path: Path) -> None:
     )
     assert not call_res.is_error
     assert "Ingress drops unsolicited inbound packets." in call_res.content[0].text
+
+
+def test_mcp_enforces_markdown_only_write_zones_and_read_caps(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    assert settings.vault_root is not None
+    _write_note(settings.vault_root, "Scripts/template.js", "console.log('hi');\n")
+    _write_note(settings.vault_root, "Engineering/Huge.md", "# Huge\n" + ("A" * 1_100_000))
+    _write_note(settings.vault_root, "Engineering/Long.md", "# Long\n" + ("B" * 60_000))
+
+    tools = MemoryTools(
+        settings=settings,
+        indexer=VaultIndexer(settings=settings, embedder=FakeEmbedder()),
+    )
+
+    # Non-markdown reads & writes are blocked
+    js_read = tools.memory_read("Scripts/template.js")
+    assert "access denied" in js_read.lower()
+    assert "console.log" not in js_read
+
+    js_write = tools.memory_write_canonical("Scripts/template.js", "alert(1);\n")
+    assert "access denied" in js_write.lower()
+    assert (settings.vault_root / "Scripts" / "template.js").read_text(encoding="utf-8") == "console.log('hi');\n"
+
+    # Control characters in path are rejected cleanly as Access denied
+    assert "access denied" in tools.memory_read("Engineering/Bad\x00.md").lower()
+
+    # Oversized files (>1 MiB) are rejected; long readable notes are truncated cleanly
+    huge_read = tools.memory_read("Engineering/Huge.md")
+    assert "exceeds maximum readable size" in huge_read.lower()
+
+    long_read = tools.memory_read("Engineering/Long.md")
+    assert len(long_read) <= 50_000
+    assert "truncated" in long_read.lower()
+
+    # Managed zones cannot be overwritten via memory_write_canonical
+    for managed_path in (
+        "Memory/Staging/2026-12-24.md",
+        "Memory/Archive/Staging/2026-12/2026-12-24.md",
+        "Memory/Vault Index.md",
+    ):
+        res = tools.memory_write_canonical(managed_path, "# Tampered\n")
+        assert "access denied" in res.lower()
+        assert not (settings.vault_root / managed_path).exists()
+
+    # Core Profile and Review Queue remain writable canonical control notes
+    assert "Updated Memory/Core Profile.md" in tools.memory_write_canonical(
+        "Memory/Core Profile.md", "# Core Profile\n\nUpdated.\n"
+    )
+    assert "Updated Memory/Review Queue.md" in tools.memory_write_canonical(
+        "Memory/Review Queue.md", "# Review Queue\n\n- [ ] Item\n"
+    )
+

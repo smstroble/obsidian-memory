@@ -29,6 +29,10 @@ from obsidian_memory.vault import (
 _H2_RE = re.compile(r"^\s{0,3}##(?!#)(?:\s+(.*?))?\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*$")
+_MAX_READ_BYTES = 1_048_576
+_MAX_READ_CHARS = 50_000
+_NON_CANONICAL_PREFIXES = ("memory/staging/", "memory/archive/")
+_NON_CANONICAL_FILES = frozenset({"memory/vault index.md"})
 
 
 def _clean_heading(raw_heading: str) -> str:
@@ -90,6 +94,15 @@ def _split_frontmatter_prefix(raw: str) -> tuple[str, str]:
     _, body = parse_frontmatter(raw)
     prefix_len = len(raw) - len(body)
     return raw[:prefix_len], body
+
+
+def _truncate_read_output(text: str, max_chars: int = _MAX_READ_CHARS) -> str:
+    """Truncate overly large note reads to protect context budgets."""
+    if len(text) <= max_chars:
+        return text
+    suffix = "\n...[truncated; use section=... to read a specific ## section]"
+    cutoff = max(0, max_chars - len(suffix))
+    return text[:cutoff].rstrip() + suffix
 
 
 class MemoryTools:
@@ -157,7 +170,9 @@ class MemoryTools:
         assert self.settings.vault_root is not None
 
         try:
-            target = resolve_vault_path(self.settings.vault_root, path)
+            target = resolve_vault_path(
+                self.settings.vault_root, path, require_markdown=True
+            )
         except VaultAccessError as exc:
             return f"Access denied: {exc}"
 
@@ -165,13 +180,19 @@ class MemoryTools:
             return f"Note not found: {path}"
 
         try:
+            size_bytes = target.stat().st_size
+            if size_bytes > _MAX_READ_BYTES:
+                return (
+                    f"Read error for {path}: note exceeds maximum readable size "
+                    f"({size_bytes} bytes > {_MAX_READ_BYTES} bytes)."
+                )
             raw = target.read_text(encoding="utf-8", errors="replace")
         except OSError as exc:
             return f"Read error for {path}: {exc}"
 
         redacted, _ = redact_text(raw)
         if section is None or not section.strip():
-            return redacted
+            return _truncate_read_output(redacted)
 
         _, body = _split_frontmatter_prefix(redacted)
         body_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -180,7 +201,7 @@ class MemoryTools:
             return f"Section {section!r} not found in {path}."
 
         start_idx, end_idx = span
-        return "\n".join(body_lines[start_idx:end_idx]).strip()
+        return _truncate_read_output("\n".join(body_lines[start_idx:end_idx]).strip())
 
     def memory_stage(
         self,
@@ -230,9 +251,18 @@ class MemoryTools:
         assert self.settings.vault_root is not None
 
         try:
-            target = resolve_vault_path(self.settings.vault_root, path)
+            target = resolve_vault_path(
+                self.settings.vault_root, path, require_markdown=True
+            )
         except VaultAccessError as exc:
             return f"Access denied: {exc}"
+
+        rel_lower = target.relative_to(self.settings.vault_root.resolve()).as_posix().lower()
+        if rel_lower.startswith(_NON_CANONICAL_PREFIXES) or rel_lower in _NON_CANONICAL_FILES:
+            return (
+                f"Access denied: {path!r} is a managed memory path and cannot be "
+                "overwritten via memory_write_canonical."
+            )
 
         try:
             assert_no_secrets_for_write(content)

@@ -189,6 +189,8 @@ class TestVaultPathGuard:
             "Restricted/secrets.md",
             "restricted/secrets.md",
             "RESTRICTED/sub/secrets.md",
+            "Restricted./secrets.md",
+            "Restricted /secrets.md",
             "Notes/Restricted/inner.md",
             ".obsidian/app.json",
             ".OBSIDIAN/plugins/data.json",
@@ -199,6 +201,8 @@ class TestVaultPathGuard:
             "Notes/.env",
             "../outside.md",
             "Notes/../../outside.md",
+            "Notes/evil\x00.md",
+            "Notes/evil\nline.md",
             "",
             ".",
         ],
@@ -211,6 +215,27 @@ class TestVaultPathGuard:
 
         with pytest.raises(vault.VaultAccessError):
             vault.resolve_vault_path(vault_root, rel_path)
+
+    @pytest.mark.parametrize(
+        "rel_path",
+        [
+            "Scripts/hook.js",
+            "Scripts/run.sh",
+            "Scripts/tool.py",
+            "Data/secrets.json",
+            "Notes/readme.txt",
+            "Board.canvas",
+            "NoExtension",
+        ],
+    )
+    def test_resolve_require_markdown_blocks_non_md_extensions(
+        self, tmp_path: Path, rel_path: str
+    ) -> None:
+        vault_root = tmp_path / "vault"
+        vault_root.mkdir()
+
+        with pytest.raises(vault.VaultAccessError):
+            vault.resolve_vault_path(vault_root, rel_path, require_markdown=True)
 
     def test_resolve_blocks_absolute_path_outside_vault(self, tmp_path: Path) -> None:
         vault_root = tmp_path / "vault"

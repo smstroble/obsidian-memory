@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import tempfile
 import time
 from pathlib import Path
@@ -23,9 +24,21 @@ class VaultAccessError(Exception):
     """Raised when a path escapes the vault root or enters an excluded location."""
 
 
+def _has_control_chars(value: str) -> bool:
+    """Return True if value contains NUL or ASCII control characters."""
+    return any(ord(ch) < 32 or ord(ch) == 127 for ch in value)
+
+
 def _is_excluded_segment(segment: str) -> bool:
     """Return True if a single path segment is excluded by policy."""
-    return segment.startswith(".") or segment.lower() in EXCLUDED_SEGMENTS
+    normalized = segment.rstrip(" .")
+    if not normalized:
+        return True
+    return (
+        segment.startswith(".")
+        or normalized.startswith(".")
+        or normalized.lower() in EXCLUDED_SEGMENTS
+    )
 
 
 def _has_excluded_part(parts: tuple[str, ...]) -> bool:
@@ -50,10 +63,17 @@ def _assert_inside_allowed_vault(resolved_root: Path, resolved_target: Path) -> 
         )
 
 
-def resolve_vault_path(vault_root: Path, rel_path: str) -> Path:
-    """Resolve a vault-relative path, rejecting traversal and excluded segments."""
+def resolve_vault_path(
+    vault_root: Path,
+    rel_path: str,
+    *,
+    require_markdown: bool = False,
+) -> Path:
+    """Resolve a vault-relative path, rejecting traversal, control chars, and excluded segments."""
     if not isinstance(rel_path, str) or not rel_path.strip():
         raise VaultAccessError("Relative path must be a non-empty string.")
+    if _has_control_chars(rel_path):
+        raise VaultAccessError("Relative path must not contain control characters.")
 
     raw_path = Path(rel_path)
     if raw_path.is_absolute() or raw_path.drive:
@@ -66,8 +86,16 @@ def resolve_vault_path(vault_root: Path, rel_path: str) -> Path:
         raise VaultAccessError(f"Path enters an excluded vault segment: {rel_path!r}")
 
     resolved_root = vault_root.resolve()
-    resolved_target = (resolved_root / raw_path).resolve()
+    try:
+        resolved_target = (resolved_root / raw_path).resolve()
+    except (OSError, ValueError) as exc:
+        raise VaultAccessError(f"Invalid vault path {rel_path!r}: {exc}") from exc
+
     _assert_inside_allowed_vault(resolved_root, resolved_target)
+    if require_markdown and resolved_target.suffix.lower() != ".md":
+        raise VaultAccessError(
+            f"Only Markdown (.md) notes are permitted: {rel_path!r}"
+        )
     return resolved_target
 
 
@@ -136,10 +164,23 @@ def render_frontmatter(meta: dict[str, Any], body: str) -> str:
     return f"---\n{dumped}\n---\n{body}"
 
 
-def atomic_write_text(path: Path, content: str, retries: int = 5) -> None:
+def atomic_write_text(
+    path: Path,
+    content: str,
+    retries: int = 5,
+    *,
+    preserve_mode: bool = True,
+) -> None:
     """Write UTF-8 text atomically via a temporary file with lock-retry backoff."""
     if retries < 1:
         raise ValueError("retries must be at least 1")
+
+    existing_mode: int | None = None
+    if preserve_mode and path.exists():
+        try:
+            existing_mode = stat.S_IMODE(path.stat().st_mode)
+        except OSError:
+            existing_mode = None
 
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_fd, tmp_name = tempfile.mkstemp(
@@ -153,6 +194,12 @@ def atomic_write_text(path: Path, content: str, retries: int = 5) -> None:
             handle.write(content)
             handle.flush()
             os.fsync(handle.fileno())
+
+        if existing_mode is not None:
+            try:
+                os.chmod(tmp_path, existing_mode)
+            except OSError:
+                pass
 
         for attempt in range(retries):
             try:
