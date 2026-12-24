@@ -1,0 +1,16 @@
+{
+  "name": "obsidian-memory",
+  "displayName": "Obsidian Memory",
+  "version": "0.1.0",
+  "description": "Local-first persistent memory subsystem backed by your Obsidian vault with hybrid FTS5 + ONNX vector search, SessionStart context injection, secret redaction, and safe nightly consolidation.",
+  "author": {
+    "name": "wester911",
+    "url": "https://github.com/wester911"
+  },
+  "repository": "https://github.com/wester911/obsidian-memory",
+  "suggestedPrompts": [
+    "Search my Obsidian memory for recent project decisions",
+    "Let's go through the memory review queue",
+    "Run memory consolidation on pending staged notes"
+  ]
+}

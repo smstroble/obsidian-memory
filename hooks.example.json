@@ -1,0 +1,11 @@
+{
+  "obsidian-memory-session-start": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "\"/path/to/plugins/obsidian-memory/.venv/bin/python\" ./hooks/session_start.py",
+        "timeout": 10
+      }
+    ]
+  }
+}

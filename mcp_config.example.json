@@ -1,0 +1,13 @@
+{
+  "mcpServers": {
+    "obsidian-memory": {
+      "command": "/path/to/plugins/obsidian-memory/.venv/bin/python",
+      "args": ["-m", "obsidian_memory.mcp_server"],
+      "env": {
+        "PYTHONPATH": "/path/to/plugins/obsidian-memory/src",
+        "OBSIDIAN_VAULT_PATH": "/path/to/your/Obsidian Vault",
+        "OBSIDIAN_MEMORY_DATA_DIR": "/path/to/home/.gemini/antigravity/obsidian-memory"
+      }
+    }
+  }
+}
