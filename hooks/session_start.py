@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 import re
 import sys
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 # Allow running directly from the plugin repo even if not installed in editable mode.
@@ -116,8 +116,8 @@ def _parse_iso_utc(raw_ts: object) -> datetime | None:
     except ValueError:
         return None
     if dt.tzinfo is None:
-        return dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        return dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _build_staleness_notice(
@@ -135,7 +135,7 @@ def _build_staleness_notice(
             f"consolidation yet; consider running memory-consolidation."
         )
 
-    age_hours = (datetime.now(timezone.utc) - last_dt).total_seconds() / 3600.0
+    age_hours = (datetime.now(UTC) - last_dt).total_seconds() / 3600.0
     if age_hours > stale_hours:
         return (
             f"Notice: {pending_count} pending staging item(s); last consolidation was "

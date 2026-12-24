@@ -338,7 +338,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    if sys.version_info < (3, 11):
+    if sys.version_info < (3, 11):  # noqa: UP036 — runtime guard for older system Python
         print("Error: obsidian-memory requires Python 3.11 or newer.", file=sys.stderr)
         return 1
 

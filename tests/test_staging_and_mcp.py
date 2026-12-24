@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
-import hashlib
 import json
 import re
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
-import numpy as np
 import pytest
+from conftest import FakeEmbedder
+from conftest import make_settings as _make_settings
+from conftest import write_note as _write_note
 
 from obsidian_memory.config import Settings
 from obsidian_memory.indexer import VaultIndexer
@@ -25,69 +26,6 @@ from obsidian_memory.staging import (
     record_consolidation_run,
 )
 from obsidian_memory.vault import VaultAccessError
-
-_CONCEPT_BUCKETS: dict[str, int] = {
-    "router": 0,
-    "gateway": 0,
-    "ingress": 0,
-    "firewall": 0,
-    "subnet": 0,
-    "runner": 1,
-    "build": 1,
-    "proxy": 1,
-    "sprinkler": 2,
-    "irrigation": 2,
-}
-
-
-class FakeEmbedder:
-    """Deterministic unit-norm float32 embedder for tests."""
-
-    dims = 64
-
-    def embed(self, texts: list[str]) -> np.ndarray:
-        if not texts:
-            return np.empty((0, self.dims), dtype=np.float32)
-
-        rows = np.zeros((len(texts), self.dims), dtype=np.float32)
-        for row_idx, text in enumerate(texts):
-            tokens = re.findall(r"[a-z0-9]+", text.lower())
-            for token in tokens:
-                bucket = _CONCEPT_BUCKETS.get(token)
-                if bucket is not None:
-                    rows[row_idx, bucket] += 4.0
-                else:
-                    digest = hashlib.sha256(token.encode("utf-8")).digest()
-                    idx = 3 + (int.from_bytes(digest[:4], "big") % (self.dims - 3))
-                    rows[row_idx, idx] += 1.0
-            norm = float(np.linalg.norm(rows[row_idx]))
-            if norm > 0.0:
-                rows[row_idx] /= norm
-            else:
-                rows[row_idx, 0] = 1.0
-        return rows.astype(np.float32)
-
-
-def _make_settings(tmp_path: Path, create_vault: bool = True) -> Settings:
-    vault_root = tmp_path / "vault"
-    if create_vault:
-        vault_root.mkdir(parents=True, exist_ok=True)
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    return Settings(
-        vault_root=vault_root,
-        data_dir=data_dir,
-        db_path=data_dir / "index.db",
-        state_path=data_dir / "state.json",
-        model_cache_dir=data_dir / "models",
-    )
-
-
-def _write_note(vault_root: Path, rel_path: str, content: str) -> Path:
-    path = vault_root / rel_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return path
 
 
 def test_staging_append_list_and_snapshot_safe_archive(tmp_path: Path) -> None:
@@ -159,7 +97,7 @@ def test_staging_append_list_and_snapshot_safe_archive(tmp_path: Path) -> None:
     assert [e.entry_id for e in pending_after_partial] == [e2.entry_id, e3.entry_id]
 
     # Archived entry is present under Memory/Archive/Staging/<YYYY-MM>/<source_filename>
-    yyyymm = datetime.now(timezone.utc).strftime("%Y-%m")
+    yyyymm = datetime.now(UTC).strftime("%Y-%m")
     expected_archive_rel = f"Memory/Archive/Staging/{yyyymm}/{staging_file.name}"
     assert res1["archived_files"] == [expected_archive_rel]
     assert (vault_root / expected_archive_rel).exists()
@@ -713,12 +651,12 @@ def test_h1_terminates_h2_section_and_preserves_crlf(tmp_path: Path) -> None:
     note_path = settings.vault_root / "Engineering" / "Sections.md"
     note_path.parent.mkdir(parents=True, exist_ok=True)
     note_path.write_bytes(
-        (
-            "---\r\ndomain: engineering\r\n---\r\n"
-            "# Chapter 1\r\n\r\n"
-            "## Target\r\nOld body.\r\n\r\n"
-            "# Chapter 2\r\nKeep chapter 2 intact.\r\n"
-        ).encode("utf-8")
+        
+            b"---\r\ndomain: engineering\r\n---\r\n"
+            b"# Chapter 1\r\n\r\n"
+            b"## Target\r\nOld body.\r\n\r\n"
+            b"# Chapter 2\r\nKeep chapter 2 intact.\r\n"
+        
     )
 
     tools = MemoryTools(

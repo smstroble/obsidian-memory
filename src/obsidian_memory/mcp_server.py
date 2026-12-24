@@ -8,16 +8,14 @@ from typing import Literal
 from mcp.types import ToolAnnotations
 
 try:
-    from mcp.server.fastmcp import FastMCP
-except ImportError:  # mcp>=2.0 renamed FastMCP to MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
+except ImportError:  # pragma: no cover - legacy mcp<2.0 fallback
+    from mcp.server.fastmcp import FastMCP  # type: ignore[attr-defined,no-redef]
 
-from obsidian_memory.chunker import (
-    H2_RE as _H2_RE,
-    clean_heading as _clean_heading,
-    find_h2_section_span as _find_h2_section_span,
-    normalize_section_name as _normalize_section_name,
-)
+from obsidian_memory.chunker import H2_RE as _H2_RE
+from obsidian_memory.chunker import clean_heading as _clean_heading
+from obsidian_memory.chunker import find_h2_section_span as _find_h2_section_span
+from obsidian_memory.chunker import normalize_section_name as _normalize_section_name
 from obsidian_memory.config import Settings, load_settings
 from obsidian_memory.embeddings import Embedder
 from obsidian_memory.indexer import VaultIndexer
@@ -394,28 +392,28 @@ def create_server(
     mcp = FastMCP("ObsidianMemory")
 
     _read_only = ToolAnnotations(
-        readOnlyHint=True,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=True,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     )
     _append_only = ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=False,
-        openWorldHint=False,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=False,
+        open_world_hint=False,
     )
     _destructive = ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=True,
-        idempotentHint=False,
-        openWorldHint=False,
+        read_only_hint=False,
+        destructive_hint=True,
+        idempotent_hint=False,
+        open_world_hint=False,
     )
     _idempotent_maintenance = ToolAnnotations(
-        readOnlyHint=False,
-        destructiveHint=False,
-        idempotentHint=True,
-        openWorldHint=False,
+        read_only_hint=False,
+        destructive_hint=False,
+        idempotent_hint=True,
+        open_world_hint=False,
     )
 
     @mcp.tool(annotations=_read_only)

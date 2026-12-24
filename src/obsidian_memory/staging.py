@@ -6,7 +6,7 @@ import json
 import re
 import secrets
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 from obsidian_memory.locking import file_lock, vault_lock_path
@@ -212,7 +212,7 @@ def append_staging_entry(
         else None
     )
 
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     date_str = now.date().isoformat()
     entry_id = f"stg_{now.strftime('%Y%m%d')}_{now.strftime('%H%M%S')}_{secrets.token_hex(4)}"
     timestamp = now.isoformat()
@@ -300,7 +300,7 @@ def _archive_month_for_file(file_path: Path, first_entry: StagingEntry) -> str:
         r"^\d{4}-\d{2}$", first_entry.timestamp[:7]
     ):
         return first_entry.timestamp[:7]
-    return datetime.now(timezone.utc).strftime("%Y-%m")
+    return datetime.now(UTC).strftime("%Y-%m")
 
 
 def archive_staging_entries(
@@ -341,7 +341,7 @@ def archive_staging_entries(
 
         archived_count = 0
         archived_files: set[str] = set()
-        today_utc = datetime.now(timezone.utc).date()
+        today_utc = datetime.now(UTC).date()
 
         for file_path in candidate_files:
             if not file_path.is_file():
@@ -420,7 +420,7 @@ def record_consolidation_run(
     effective_lock = lock_path or (state_path.parent / ".state.lock")
     with file_lock(effective_lock):
         state = read_state(state_path)
-        state["last_consolidation_at"] = datetime.now(timezone.utc).isoformat()
+        state["last_consolidation_at"] = datetime.now(UTC).isoformat()
         atomic_write_text(
             state_path,
             json.dumps(state, indent=2) + "\n",

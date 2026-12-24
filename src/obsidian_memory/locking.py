@@ -5,13 +5,14 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import os
+import sys
 import tempfile
 import threading
 import time
 from collections.abc import Iterator
 from pathlib import Path
 
-if os.name == "nt":
+if sys.platform == "win32":
     import msvcrt
 else:
     import fcntl
@@ -51,24 +52,24 @@ def _acquire_os_lock(fd: int, timeout: float) -> None:
     delay = 0.005
     while True:
         try:
-            if os.name == "nt":
+            if sys.platform == "win32":
                 os.lseek(fd, 0, os.SEEK_SET)
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
             else:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
             return
-        except OSError:
+        except OSError as exc:
             if time.monotonic() >= deadline:
                 raise TimeoutError(
                     f"Timed out waiting for advisory file lock after {timeout:.1f}s"
-                )
+                ) from exc
             time.sleep(delay)
             delay = min(delay * 1.5, 0.05)
 
 
 def _release_os_lock(fd: int) -> None:
     try:
-        if os.name == "nt":
+        if sys.platform == "win32":
             os.lseek(fd, 0, os.SEEK_SET)
             msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
         else:
@@ -103,7 +104,7 @@ def file_lock(lock_path: Path, timeout: float = 10.0) -> Iterator[None]:
     try:
         resolved.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(resolved), os.O_CREAT | os.O_RDWR, 0o600)
-        if os.name == "nt":
+        if sys.platform == "win32":
             # Ensure at least 1 byte exists for msvcrt.locking on Windows.
             if os.fstat(fd).st_size == 0:
                 os.write(fd, b"\0")

@@ -8,7 +8,7 @@ import os
 import subprocess
 import sys
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
 from obsidian_memory.config import MAX_SESSION_CHARS
@@ -140,7 +140,7 @@ def test_session_start_outputs_nested_system_message_and_respects_budget(
     )
 
     # Stale consolidation (>48 hours ago)
-    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=72)).isoformat()
+    stale_ts = (datetime.now(UTC) - timedelta(hours=72)).isoformat()
     (data_dir / "state.json").write_text(
         json.dumps({"last_consolidation_at": stale_ts}),
         encoding="utf-8",
@@ -210,7 +210,7 @@ def test_session_start_truncates_oversized_notes_preserving_alerts(
         "Memory/Review Queue.md",
         "- [ ] **Conflict** (2026-12-05): Check DNS primary IP.\n",
     )
-    stale_ts = (datetime.now(timezone.utc) - timedelta(hours=60)).isoformat()
+    stale_ts = (datetime.now(UTC) - timedelta(hours=60)).isoformat()
     (data_dir / "state.json").write_text(
         json.dumps({"last_consolidation_at": stale_ts}),
         encoding="utf-8",
@@ -249,7 +249,7 @@ def test_session_start_no_staleness_alert_when_fresh(tmp_path: Path) -> None:
         "| domain:dev | kind:fact | target:Dev/Workstation.md -->\n",
     )
 
-    fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=2)).isoformat()
+    fresh_ts = (datetime.now(UTC) - timedelta(hours=2)).isoformat()
     (data_dir / "state.json").write_text(
         json.dumps({"last_consolidation_at": fresh_ts}),
         encoding="utf-8",
@@ -312,7 +312,7 @@ def test_session_start_resolves_custom_data_dir_via_config_local_json(
         json.dumps({"vault_path": str(vault_root)}),
         encoding="utf-8",
     )
-    fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    fresh_ts = (datetime.now(UTC) - timedelta(hours=1)).isoformat()
     (custom_data / "state.json").write_text(
         json.dumps({"last_consolidation_at": fresh_ts}),
         encoding="utf-8",

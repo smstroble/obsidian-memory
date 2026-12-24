@@ -7,7 +7,7 @@ import hashlib
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
@@ -294,7 +294,7 @@ class VaultIndexer:
         else:
             placeholders = ", ".join("?" for _ in current_alert_kinds)
             conn.execute(
-                f"DELETE FROM redaction_alerts WHERE rel_path = ? AND kind NOT IN ({placeholders})",
+                f"DELETE FROM redaction_alerts WHERE rel_path = ? AND kind NOT IN ({placeholders})",  # noqa: S608
                 [rel_path, *sorted(current_alert_kinds)],
             )
         for kind in new_alert_kinds:
@@ -321,7 +321,7 @@ class VaultIndexer:
                     "type": "review_queue",
                     "domain": "memory",
                     "status": "active",
-                    "updated": datetime.now(timezone.utc).date(),
+                    "updated": datetime.now(UTC).date(),
                 },
                 "\n# Review Queue\n\n",
             )
@@ -338,7 +338,7 @@ class VaultIndexer:
         vault_root = self._require_vault_root()
         resolved_root = vault_root.resolve()
         allowed_files = iter_allowed_markdown_files(vault_root)
-        today_str = datetime.now(timezone.utc).date().isoformat()
+        today_str = datetime.now(UTC).date().isoformat()
 
         indexed_files = 0
         skipped_files = 0
@@ -424,7 +424,7 @@ class VaultIndexer:
                         redaction_alerts += 1
 
                 mtime_iso = datetime.fromtimestamp(
-                    stat.st_mtime, tz=timezone.utc
+                    stat.st_mtime, tz=UTC
                 ).date().isoformat()
                 meta, raw_chunks = chunk_markdown(rel_path, redacted_raw, mtime_iso=mtime_iso)
                 non_empty_chunks = _enrich_chunks_with_tags(meta, raw_chunks)
@@ -510,7 +510,7 @@ class VaultIndexer:
                 """
             ).fetchall()
 
-        today = datetime.now(timezone.utc).date()
+        today = datetime.now(UTC).date()
         lines: list[str] = ["# Vault Index", ""]
 
         domain_entries: dict[str, list[str]] = {}
@@ -611,7 +611,7 @@ class VaultIndexer:
         with contextlib.closing(self._connect()) as conn:
             # Phase 1: fetch only lightweight (id, embedding) rows for vector scoring.
             vec_rows = conn.execute(
-                f"SELECT c.id, c.embedding FROM chunks c WHERE 1 = 1 {where_sql}",
+                f"SELECT c.id, c.embedding FROM chunks c WHERE 1 = 1 {where_sql}",  # noqa: S608
                 params,
             ).fetchall()
 
@@ -629,7 +629,7 @@ class VaultIndexer:
                     WHERE chunks_fts MATCH ? {where_sql}
                     ORDER BY bm25(chunks_fts) ASC
                     LIMIT ?
-                    """,
+                    """,  # noqa: S608
                     [fts_query, *params, candidate_pool],
                 ).fetchall()
                 for rank, row in enumerate(bm25_rows, start=1):
@@ -674,7 +674,7 @@ class VaultIndexer:
                        c.note_type, c.updated, c.text
                 FROM chunks c
                 WHERE c.id IN ({placeholders})
-                """,
+                """,  # noqa: S608
                 candidate_ids,
             ).fetchall()
 

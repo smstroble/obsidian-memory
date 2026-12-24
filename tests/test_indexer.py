@@ -3,85 +3,20 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import os
-import re
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
+import pytest
+from conftest import FakeEmbedder
+from conftest import make_settings as _make_settings
+from conftest import write_note as _write_note
 
 from obsidian_memory.config import DEFAULT_DATA_DIR, EMBEDDING_MODEL, Settings
 from obsidian_memory.embeddings import Embedder, FastEmbedder
 from obsidian_memory.indexer import IndexStats, SearchHit, VaultIndexer
-
-_CONCEPT_BUCKETS: dict[str, int] = {
-    "router": 0,
-    "gateway": 0,
-    "ingress": 0,
-    "firewall": 0,
-    "subnet": 0,
-    "build": 1,
-    "runner": 1,
-    "proxy": 1,
-    "cache": 1,
-    "pipeline": 1,
-    "garden": 2,
-    "irrigation": 2,
-    "sprinkler": 2,
-    "valve": 2,
-    "lawn": 2,
-}
-
-
-class FakeEmbedder:
-    """Deterministic unit-norm float32 embedder with concept buckets for tests."""
-
-    dims = 64
-
-    def embed(self, texts: list[str]) -> np.ndarray:
-        if not texts:
-            return np.empty((0, self.dims), dtype=np.float32)
-
-        rows = np.zeros((len(texts), self.dims), dtype=np.float32)
-        for row_idx, text in enumerate(texts):
-            tokens = re.findall(r"[a-z0-9]+", text.lower())
-            for token in tokens:
-                bucket = _CONCEPT_BUCKETS.get(token)
-                if bucket is not None:
-                    rows[row_idx, bucket] += 4.0
-                else:
-                    digest = hashlib.sha256(token.encode("utf-8")).digest()
-                    idx = 3 + (int.from_bytes(digest[:4], "big") % (self.dims - 3))
-                    rows[row_idx, idx] += 1.0
-            norm = float(np.linalg.norm(rows[row_idx]))
-            if norm > 0.0:
-                rows[row_idx] /= norm
-            else:
-                rows[row_idx, 0] = 1.0
-        return rows.astype(np.float32)
-
-
-def _make_settings(tmp_path: Path, model_cache_dir: Path | None = None) -> Settings:
-    vault_root = tmp_path / "vault"
-    vault_root.mkdir(parents=True, exist_ok=True)
-    data_dir = tmp_path / "data"
-    data_dir.mkdir(parents=True, exist_ok=True)
-    return Settings(
-        vault_root=vault_root,
-        data_dir=data_dir,
-        db_path=data_dir / "index.db",
-        state_path=data_dir / "state.json",
-        model_cache_dir=model_cache_dir or (data_dir / "models"),
-    )
-
-
-def _write_note(vault_root: Path, rel_path: str, content: str) -> Path:
-    path = vault_root / rel_path
-    path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content, encoding="utf-8")
-    return path
 
 
 class TestVaultIndexer:
@@ -311,7 +246,7 @@ class TestVaultIndexer:
         review_queue_path = settings.vault_root / "Memory" / "Review Queue.md"
         assert review_queue_path.exists()
         queue_text_1 = review_queue_path.read_text(encoding="utf-8")
-        today_str = datetime.now(timezone.utc).date().isoformat()
+        today_str = datetime.now(UTC).date().isoformat()
         assert f"**Secret Redacted** ({today_str})" in queue_text_1
         assert "`Engineering/Credentials.md`" in queue_text_1
         assert "secret_assignment detected (line 6)" in queue_text_1
@@ -421,7 +356,7 @@ class TestVaultIndexer:
         assert "type: vault_index" in content
         assert "domain: memory" in content
         assert "status: active" in content
-        assert f"updated: {datetime.now(timezone.utc).date().isoformat()}" in content
+        assert f"updated: {datetime.now(UTC).date().isoformat()}" in content
 
         assert "`Engineering/Kubernetes.md` — Staging Kubernetes cluster. *(updated 2026-05-10)*" in content
         assert "`Personal/Irrigation.md` — Backyard sprinkler schedule. *(updated 2026-05-11)*" in content
@@ -595,6 +530,7 @@ class TestVaultIndexer:
 
 
 
+@pytest.mark.integration
 class TestFastEmbedderSmoke:
     def test_real_fastembed_smoke(self, tmp_path: Path) -> None:
         cache_env = os.environ.get("OBSIDIAN_MEMORY_TEST_MODEL_CACHE")
