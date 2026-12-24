@@ -128,6 +128,7 @@ class VaultIndexer:
                 model_name=settings.embedding_model,
             )
         )
+        self._schema_ready_path: Path | None = None
 
     def _require_vault_root(self) -> Path:
         if self.settings.vault_root is None:
@@ -139,10 +140,14 @@ class VaultIndexer:
 
     def _connect(self) -> sqlite3.Connection:
         self.settings.db_path.parent.mkdir(parents=True, exist_ok=True)
-        conn = sqlite3.connect(self.settings.db_path)
+        existed = self.settings.db_path.exists()
+        conn = sqlite3.connect(self.settings.db_path, timeout=15.0)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA journal_mode=WAL;")
-        conn.executescript(_SCHEMA_SQL)
+        conn.execute("PRAGMA busy_timeout = 15000;")
+        if self._schema_ready_path != self.settings.db_path or not existed:
+            conn.execute("PRAGMA journal_mode=WAL;")
+            conn.executescript(_SCHEMA_SQL)
+            self._schema_ready_path = self.settings.db_path
         return conn
 
     def _delete_chunk_rows(self, conn: sqlite3.Connection, rel_path: str) -> None:
@@ -289,16 +294,25 @@ class VaultIndexer:
                 if rel_path.lower() in _CONTROL_FILES:
                     continue
 
-                seen_paths.add(rel_path)
-                stat = file_path.stat()
+                try:
+                    stat = file_path.stat()
+                except (FileNotFoundError, PermissionError):
+                    continue
+
                 mtime_ns = stat.st_mtime_ns
                 prev = existing_files.get(rel_path)
 
                 if not full and prev is not None and prev[0] == mtime_ns:
+                    seen_paths.add(rel_path)
                     skipped_files += 1
                     continue
 
-                raw = file_path.read_text(encoding="utf-8", errors="replace")
+                try:
+                    raw = file_path.read_text(encoding="utf-8", errors="replace")
+                except (FileNotFoundError, PermissionError):
+                    continue
+
+                seen_paths.add(rel_path)
                 sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
                 if not full and prev is not None and prev[1] == sha256:

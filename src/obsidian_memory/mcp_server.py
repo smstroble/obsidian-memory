@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import re
+import sqlite3
+from typing import Literal
+
+from mcp.types import ToolAnnotations
 
 try:
     from mcp.server.fastmcp import FastMCP
@@ -32,6 +36,7 @@ _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*$")
 _MAX_READ_BYTES = 1_048_576
 _MAX_READ_CHARS = 50_000
+_MAX_SEARCH_LIMIT = 50
 _NON_CANONICAL_PREFIXES = ("memory/staging/", "memory/archive/")
 _NON_CANONICAL_FILES = frozenset({"memory/vault index.md"})
 
@@ -137,14 +142,15 @@ class MemoryTools:
         if unavailable:
             return unavailable
 
+        clamped_limit = min(limit, _MAX_SEARCH_LIMIT) if limit > 0 else limit
         try:
             hits = self.indexer.search(
                 query=query,
                 domain=domain,
-                limit=limit,
+                limit=clamped_limit,
                 include_archived=include_archived,
             )
-        except (OSError, VaultAccessError, ValueError) as exc:
+        except (OSError, VaultAccessError, ValueError, sqlite3.Error, RuntimeError) as exc:
             return f"Search error: {exc}"
 
         if not hits:
@@ -232,7 +238,7 @@ class MemoryTools:
             self.indexer.sync(full=False, update_vault_index=False)
         except SecretBlockedError as exc:
             return f"Blocked: {exc}"
-        except (VaultAccessError, ValueError, OSError, TimeoutError) as exc:
+        except (VaultAccessError, ValueError, OSError, TimeoutError, sqlite3.Error, RuntimeError) as exc:
             return f"Error staging entry: {exc}"
 
         return (
@@ -325,7 +331,7 @@ class MemoryTools:
 
                 atomic_write_text(target, final_text)
             stats = self.indexer.sync(full=False, update_vault_index=True)
-        except (OSError, TimeoutError) as exc:
+        except (OSError, TimeoutError, sqlite3.Error, RuntimeError) as exc:
             return f"Write error for {path}: {exc}"
 
         return (
@@ -391,7 +397,7 @@ class MemoryTools:
                 lock_path=lock_file,
             )
             self.indexer.sync(full=False, update_vault_index=False)
-        except (VaultAccessError, ValueError, OSError, TimeoutError) as exc:
+        except (VaultAccessError, ValueError, OSError, TimeoutError, sqlite3.Error, RuntimeError) as exc:
             return f"Error archiving staging entries: {exc}"
 
         archived_files = ", ".join(result["archived_files"]) or "none"
@@ -416,7 +422,7 @@ class MemoryTools:
                 consolidation_note = (
                     f" Consolidation recorded at {state['last_consolidation_at']}."
                 )
-        except (VaultAccessError, OSError) as exc:
+        except (VaultAccessError, OSError, TimeoutError, sqlite3.Error, RuntimeError) as exc:
             return f"Reindex error: {exc}"
 
         return (
@@ -437,7 +443,32 @@ def create_server(
 
     mcp = FastMCP("ObsidianMemory")
 
-    @mcp.tool()
+    _read_only = ToolAnnotations(
+        readOnlyHint=True,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+    _append_only = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+    _destructive = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=True,
+        idempotentHint=False,
+        openWorldHint=False,
+    )
+    _idempotent_maintenance = ToolAnnotations(
+        readOnlyHint=False,
+        destructiveHint=False,
+        idempotentHint=True,
+        openWorldHint=False,
+    )
+
+    @mcp.tool(annotations=_read_only)
     def memory_search(
         query: str,
         domain: str | None = None,
@@ -452,16 +483,16 @@ def create_server(
             include_archived=include_archived,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=_read_only)
     def memory_read(path: str, section: str | None = None) -> str:
         """Read a vault note or specific ## section with automatic secret redaction."""
         return tools.memory_read(path=path, section=section)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_append_only)
     def memory_stage(
         fact: str,
         domain: str,
-        kind: str = "fact",
+        kind: Literal["fact", "preference", "decision", "correction", "project"] = "fact",
         target_note: str | None = None,
         evidence: str | None = None,
     ) -> str:
@@ -474,11 +505,11 @@ def create_server(
             evidence=evidence,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=_destructive)
     def memory_write_canonical(
         path: str,
         content: str,
-        mode: str = "overwrite",
+        mode: Literal["overwrite", "replace_section"] = "overwrite",
         section: str | None = None,
     ) -> str:
         """Write or section-replace a canonical vault note with secret blocking and index sync."""
@@ -489,12 +520,12 @@ def create_server(
             section=section,
         )
 
-    @mcp.tool()
+    @mcp.tool(annotations=_read_only)
     def memory_list_staging(include_processed: bool = False) -> str:
         """List pending staging entries (or all staging entries when include_processed=True)."""
         return tools.memory_list_staging(include_processed=include_processed)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_destructive)
     def memory_archive_staging(
         files: list[str] | None = None,
         entry_ids: list[str] | None = None,
@@ -502,7 +533,7 @@ def create_server(
         """Snapshot-safely archive processed staging entries into Memory/Archive/Staging/."""
         return tools.memory_archive_staging(files=files, entry_ids=entry_ids)
 
-    @mcp.tool()
+    @mcp.tool(annotations=_idempotent_maintenance)
     def memory_reindex(
         full: bool = False, record_consolidation: bool = False
     ) -> str:

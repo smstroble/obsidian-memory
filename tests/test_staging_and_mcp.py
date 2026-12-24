@@ -646,4 +646,66 @@ def test_staging_blocks_marker_hijacking_and_delimiter_injection(tmp_path: Path)
         )
 
 
+def test_mcp_tool_annotations_schemas_and_error_resilience(tmp_path: Path) -> None:
+    import sqlite3
+    from unittest.mock import patch
+
+    settings = _make_settings(tmp_path)
+    server = create_server(settings=settings, embedder=FakeEmbedder())
+    tools_by_name = {t.name: t for t in asyncio.run(server.list_tools())}
+
+    for ro_name in ("memory_search", "memory_read", "memory_list_staging"):
+        ann = tools_by_name[ro_name].annotations
+        assert ann is not None
+        dumped = ann.model_dump(by_alias=True, exclude_none=True)
+        assert dumped["readOnlyHint"] is True
+        assert dumped["destructiveHint"] is False
+
+    for dest_name in ("memory_write_canonical", "memory_archive_staging"):
+        ann = tools_by_name[dest_name].annotations
+        assert ann is not None
+        dumped = ann.model_dump(by_alias=True, exclude_none=True)
+        assert dumped["destructiveHint"] is True
+        assert dumped["readOnlyHint"] is False
+
+    stage_schema = tools_by_name["memory_stage"].input_schema
+    assert set(stage_schema["properties"]["kind"]["enum"]) == {
+        "fact",
+        "preference",
+        "decision",
+        "correction",
+        "project",
+    }
+    write_schema = tools_by_name["memory_write_canonical"].input_schema
+    assert set(write_schema["properties"]["mode"]["enum"]) == {
+        "overwrite",
+        "replace_section",
+    }
+
+    indexer = VaultIndexer(settings=settings, embedder=FakeEmbedder())
+    tools = MemoryTools(settings=settings, indexer=indexer)
+
+    # Limit is clamped cleanly to _MAX_SEARCH_LIMIT (50)
+    captured_limits: list[int] = []
+    orig_search = indexer.search
+
+    def spy_search(*args, **kwargs):
+        captured_limits.append(kwargs["limit"])
+        return orig_search(*args, **kwargs)
+
+    with patch.object(indexer, "search", side_effect=spy_search):
+        tools.memory_search("anything", limit=999)
+    assert captured_limits == [50]
+
+    # sqlite3.OperationalError and RuntimeError are returned cleanly rather than raising
+    with patch.object(indexer, "search", side_effect=sqlite3.OperationalError("database is locked")):
+        out = tools.memory_search("test")
+    assert "search error" in out.lower() and "locked" in out.lower()
+
+    with patch.object(indexer, "sync", side_effect=RuntimeError("offline model fetch failed")):
+        out_reindex = tools.memory_reindex()
+    assert "reindex error" in out_reindex.lower() and "offline" in out_reindex.lower()
+
+
+
 

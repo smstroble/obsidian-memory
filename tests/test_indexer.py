@@ -494,6 +494,25 @@ class TestVaultIndexer:
             "(search via `memory_search`) *(updated 2026-12-05)*"
         ) in index_text
 
+    def test_sync_skips_file_vanished_mid_walk(self, tmp_path: Path) -> None:
+        from unittest.mock import patch
+
+        settings = _make_settings(tmp_path)
+        assert settings.vault_root is not None
+        keep = _write_note(settings.vault_root, "Engineering/Keep.md", "# Keep\n\nStable note.\n")
+        vanished = settings.vault_root / "Engineering" / "Vanished.md"
+
+        with patch(
+            "obsidian_memory.indexer.iter_allowed_markdown_files",
+            return_value=[keep.resolve(), vanished],
+        ):
+            indexer = VaultIndexer(settings=settings, embedder=FakeEmbedder())
+            stats = indexer.sync(update_vault_index=False)
+
+        assert stats.indexed_files == 1
+        assert stats.total_chunks == 1
+
+
 
 class TestFastEmbedderSmoke:
     def test_real_fastembed_smoke(self, tmp_path: Path) -> None:
