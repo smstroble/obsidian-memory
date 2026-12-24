@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 import sqlite3
 from typing import Literal
 
@@ -13,6 +12,12 @@ try:
 except ImportError:  # mcp>=2.0 renamed FastMCP to MCPServer
     from mcp.server.mcpserver import MCPServer as FastMCP
 
+from obsidian_memory.chunker import (
+    H2_RE as _H2_RE,
+    clean_heading as _clean_heading,
+    find_h2_section_span as _find_h2_section_span,
+    normalize_section_name as _normalize_section_name,
+)
 from obsidian_memory.config import Settings, load_settings
 from obsidian_memory.embeddings import Embedder
 from obsidian_memory.indexer import VaultIndexer
@@ -31,68 +36,11 @@ from obsidian_memory.vault import (
     resolve_vault_path,
 )
 
-_H2_RE = re.compile(r"^\s{0,3}##(?!#)(?:\s+(.*?))?\s*$")
-_FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
-_FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*$")
 _MAX_READ_BYTES = 1_048_576
 _MAX_READ_CHARS = 50_000
 _MAX_SEARCH_LIMIT = 50
 _NON_CANONICAL_PREFIXES = ("memory/staging/", "memory/archive/")
 _NON_CANONICAL_FILES = frozenset({"memory/vault index.md"})
-
-
-def _clean_heading(raw_heading: str) -> str:
-    """Strip optional trailing ATX closing hashes and whitespace."""
-    return re.sub(r"\s+#+\s*$", "", raw_heading).strip()
-
-
-def _normalize_section_name(section: str) -> str:
-    """Normalize a requested section name for case-insensitive comparison."""
-    return _clean_heading(re.sub(r"^#+\s*", "", section.strip())).casefold()
-
-
-def _find_h2_section_span(body_lines: list[str], section: str) -> tuple[int, int] | None:
-    """Find (start_line_idx, end_line_idx) for a ## section, ignoring fenced code blocks."""
-    target_key = _normalize_section_name(section)
-    if not target_key:
-        return None
-
-    fence_char: str | None = None
-    fence_len = 0
-    start_idx: int | None = None
-
-    for idx, line in enumerate(body_lines):
-        if fence_char is not None:
-            close_match = _FENCE_CLOSE_RE.match(line)
-            if close_match:
-                marker = close_match.group(1)
-                if marker[0] == fence_char and len(marker) >= fence_len:
-                    fence_char = None
-                    fence_len = 0
-            continue
-
-        open_match = _FENCE_OPEN_RE.match(line)
-        if open_match:
-            marker, info = open_match.group(1), open_match.group(2)
-            if not (marker[0] == "`" and "`" in info):
-                fence_char = marker[0]
-                fence_len = len(marker)
-                continue
-
-        h2_match = _H2_RE.match(line)
-        if not h2_match:
-            continue
-
-        heading_text = _clean_heading(h2_match.group(1) or "")
-        if start_idx is None:
-            if heading_text.casefold() == target_key:
-                start_idx = idx
-        else:
-            return start_idx, idx
-
-    if start_idx is None:
-        return None
-    return start_idx, len(body_lines)
 
 
 def _split_frontmatter_prefix(raw: str) -> tuple[str, str]:
@@ -289,10 +237,12 @@ class MemoryTools:
                     if not target.is_file():
                         return f"Note not found: {path}"
                     try:
-                        existing = target.read_text(encoding="utf-8", errors="replace")
+                        with target.open("r", encoding="utf-8", errors="replace", newline="") as handle:
+                            existing = handle.read()
                     except OSError as exc:
                         return f"Read error for {path}: {exc}"
 
+                    newline = "\r\n" if "\r\n" in existing else "\n"
                     fm_prefix, body = _split_frontmatter_prefix(existing)
                     body_lines = body.replace("\r\n", "\n").replace("\r", "\n").split("\n")
                     span = _find_h2_section_span(body_lines, section)
@@ -319,7 +269,7 @@ class MemoryTools:
                     if after and replacement_lines and replacement_lines[-1] != "" and after[0] != "":
                         replacement_lines.append("")
 
-                    rebuilt_body = "\n".join(before + replacement_lines + after).rstrip("\n") + "\n"
+                    rebuilt_body = newline.join(before + replacement_lines + after).rstrip("\r\n") + newline
                     final_text = fm_prefix + rebuilt_body
                 else:
                     return f"Error: unsupported write mode {mode!r}; expected 'overwrite' or 'replace_section'."

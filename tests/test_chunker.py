@@ -268,3 +268,44 @@ class TestChunkMarkdown:
         assert table in chunks[1].text
         assert code in chunks[1].text
         assert all(len(c.text) <= 240 for c in chunks)
+
+    def test_h1_closes_prior_h2_section_and_fallback_summary_skips_fences_and_comments(
+        self,
+    ) -> None:
+        raw = (
+            "---\n"
+            "domain: Engineering\n"
+            "status: ACTIVE\n"
+            "---\n"
+            "# Intro\n\n"
+            "<!-- comment line 1\n"
+            "comment line 2 -->\n"
+            "```python\n"
+            "print('not a summary')\n"
+            "```\n\n"
+            "Actual prose summary line.\n\n"
+            "## Old Section\n"
+            "Details under H2.\n\n"
+            "# Second Chapter\n"
+            "Details under new H1.\n"
+        )
+        meta, chunks = chunker.chunk_markdown(
+            "Engineering\\Note.md",
+            raw,
+            mtime_iso="2026-12-24",
+        )
+        assert meta.title == "Note"
+        assert meta.domain == "engineering"
+        assert meta.status == "active"
+        assert meta.summary == "Actual prose summary line."
+        assert [c.heading for c in chunks] == ["Overview", "Old Section", "Second Chapter"]
+        assert "Details under new H1." not in chunks[1].text
+        assert "Details under new H1." in chunks[2].text
+
+    def test_extremely_wide_single_table_row_splits_safely(self) -> None:
+        giant_row = "| " + ("cellword " * 400).strip() + " |"
+        raw = f"## Wide\n| Col |\n| --- |\n{giant_row}\n"
+        _, chunks = chunker.chunk_markdown("Infra/HugeTable.md", raw, mtime_iso="2026-12-24")
+        assert len(chunks) >= 2
+        assert all(len(c.text) <= 2400 for c in chunks)
+

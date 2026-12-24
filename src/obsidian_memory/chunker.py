@@ -5,20 +5,23 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from datetime import date, datetime
-from pathlib import Path, PurePosixPath
+from pathlib import PurePosixPath
 from typing import Any
 
 from obsidian_memory.vault import parse_frontmatter
 
 _ATX_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}(?:\s+(.*))?$")
-_H2_RE = re.compile(r"^\s{0,3}##\s+(.+?)\s*$")
-_H3_RE = re.compile(r"^\s{0,3}###\s+(.+?)\s*$")
+H1_RE = re.compile(r"^\s{0,3}#(?!#)(?:\s+(.*?))?\s*$")
+H2_RE = re.compile(r"^\s{0,3}##(?!#)(?:\s+(.*?))?\s*$")
+H3_RE = re.compile(r"^\s{0,3}###(?!#)(?:\s+(.*?))?\s*$")
 _FENCE_OPEN_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})(.*)$")
 _FENCE_CLOSE_RE = re.compile(r"^\s{0,3}(`{3,}|~{3,})\s*$")
 _TABLE_SEP_RE = re.compile(r"^\|[\s:|-]+\|$")
+_THEMATIC_BREAK_RE = re.compile(r"^\s{0,3}(?:[-*_]\s*){3,}$")
 
 _SUMMARY_MAX_CHARS = 140
 _TABLE_MARGIN_CHARS = 150
+_SINGLE_ROW_SOFT_CAP = 2200
 
 
 @dataclass(frozen=True, slots=True)
@@ -46,9 +49,75 @@ class Chunk:
     meta: NoteMeta
 
 
-def _clean_heading(raw_heading: str) -> str:
+def clean_heading(raw_heading: str) -> str:
     """Strip optional trailing ATX closing hashes and whitespace."""
     return re.sub(r"\s+#+\s*$", "", raw_heading).strip()
+
+
+def normalize_section_name(section: str) -> str:
+    """Normalize a requested section name for case-insensitive comparison."""
+    return clean_heading(re.sub(r"^#+\s*", "", section.strip())).casefold()
+
+
+def match_fence_open(line: str) -> tuple[str, int] | None:
+    """Return (fence_char, length) if line opens a CommonMark fenced code block."""
+    match = _FENCE_OPEN_RE.match(line)
+    if not match:
+        return None
+    marker, info = match.group(1), match.group(2)
+    if marker[0] == "`" and "`" in info:
+        return None
+    return marker[0], len(marker)
+
+
+def is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
+    """Return True if line closes the currently open fenced code block."""
+    match = _FENCE_CLOSE_RE.match(line)
+    if not match:
+        return False
+    marker = match.group(1)
+    return marker[0] == fence_char and len(marker) >= fence_len
+
+
+def find_h2_section_span(body_lines: list[str], section: str) -> tuple[int, int] | None:
+    """Find (start_line_idx, end_line_idx) for a ## section, ignoring fences and stopping at #/##."""
+    target_key = normalize_section_name(section)
+    if not target_key:
+        return None
+
+    fence_char: str | None = None
+    fence_len = 0
+    start_idx: int | None = None
+
+    for idx, line in enumerate(body_lines):
+        if fence_char is not None:
+            if is_fence_close(line, fence_char, fence_len):
+                fence_char = None
+                fence_len = 0
+            continue
+
+        opened = match_fence_open(line)
+        if opened is not None:
+            fence_char, fence_len = opened
+            continue
+
+        if start_idx is not None and H1_RE.match(line):
+            return start_idx, idx
+
+        h2_match = H2_RE.match(line)
+        if not h2_match:
+            continue
+
+        heading_text = clean_heading(h2_match.group(1) or "")
+        if start_idx is None:
+            if heading_text.casefold() == target_key:
+                start_idx = idx
+        else:
+            return start_idx, idx
+
+    if start_idx is None:
+        return None
+    return start_idx, len(body_lines)
 
 
 def _infer_note_type(rel_lower: str) -> str:
@@ -75,16 +144,55 @@ def _infer_domain(posix_path: PurePosixPath) -> str:
 
 
 def _extract_fallback_summary(body: str) -> str:
-    """Return the first non-empty non-heading line (or first ATX heading), trimmed to 140 chars."""
+    """Return the first prose line (skipping fences, HTML comments, and rules), trimmed to 140 chars."""
     first_heading: str | None = None
+    fence_char: str | None = None
+    fence_len = 0
+    in_html_comment = False
+
     for line in body.splitlines():
+        if fence_char is not None:
+            if is_fence_close(line, fence_char, fence_len):
+                fence_char = None
+                fence_len = 0
+            continue
+
+        opened = match_fence_open(line)
+        if opened is not None:
+            fence_char, fence_len = opened
+            continue
+
         stripped = line.strip()
         if not stripped:
             continue
+
+        if in_html_comment:
+            if "-->" in stripped:
+                in_html_comment = False
+                after = stripped.split("-->", 1)[1].strip()
+                if not after:
+                    continue
+                stripped = after
+            else:
+                continue
+
+        if stripped.startswith("<!--"):
+            if "-->" in stripped:
+                after = stripped.split("-->", 1)[1].strip()
+                if not after:
+                    continue
+                stripped = after
+            else:
+                in_html_comment = True
+                continue
+
+        if _THEMATIC_BREAK_RE.match(stripped):
+            continue
+
         heading_match = _ATX_HEADING_RE.match(stripped)
         if heading_match:
             if first_heading is None:
-                first_heading = _clean_heading(heading_match.group(1) or "")
+                first_heading = clean_heading(heading_match.group(1) or "")
             continue
         return stripped[:_SUMMARY_MAX_CHARS]
     return (first_heading or "")[:_SUMMARY_MAX_CHARS]
@@ -126,10 +234,10 @@ def _normalize_updated(raw_updated: Any, mtime_iso: str) -> str:
 
 
 def _non_empty_str(value: Any) -> str | None:
-    """Return stripped string if value is present and non-empty, else None."""
+    """Return single-line stripped string if value is present and non-empty, else None."""
     if value is None or isinstance(value, bool):
         return None
-    text = str(value).strip()
+    text = " ".join(str(value).splitlines()).strip()
     return text if text else None
 
 
@@ -141,11 +249,14 @@ def extract_note_meta(rel_path: str, raw: str, mtime_iso: str) -> tuple[NoteMeta
     rel_posix = posix_path.as_posix().lstrip("./")
     rel_lower = rel_posix.lower()
 
-    title = Path(rel_path).stem
-    note_type = _non_empty_str(fm.get("type")) or _infer_note_type(rel_lower)
-    domain = _non_empty_str(fm.get("domain")) or _infer_domain(posix_path)
+    title = posix_path.stem
+    raw_type = _non_empty_str(fm.get("type"))
+    note_type = raw_type.lower() if raw_type else _infer_note_type(rel_lower)
+    raw_domain = _non_empty_str(fm.get("domain"))
+    domain = raw_domain.lower() if raw_domain else _infer_domain(posix_path)
     default_status = "archived" if rel_lower.startswith("memory/archive/") else "active"
-    status = _non_empty_str(fm.get("status")) or default_status
+    raw_status = _non_empty_str(fm.get("status"))
+    status = raw_status.lower() if raw_status else default_status
     summary = _non_empty_str(fm.get("summary")) or _extract_fallback_summary(body)
     tags = _normalize_tags(fm.get("tags"))
     updated = _normalize_updated(fm.get("updated"), mtime_iso)
@@ -161,26 +272,6 @@ def extract_note_meta(rel_path: str, raw: str, mtime_iso: str) -> tuple[NoteMeta
         updated=updated,
     )
     return meta, body
-
-
-def _match_fence_open(line: str) -> tuple[str, int] | None:
-    """Return (fence_char, length) if line opens a CommonMark fenced code block."""
-    match = _FENCE_OPEN_RE.match(line)
-    if not match:
-        return None
-    marker, info = match.group(1), match.group(2)
-    if marker[0] == "`" and "`" in info:
-        return None
-    return marker[0], len(marker)
-
-
-def _is_fence_close(line: str, fence_char: str, fence_len: int) -> bool:
-    """Return True if line closes the currently open fenced code block."""
-    match = _FENCE_CLOSE_RE.match(line)
-    if not match:
-        return False
-    marker = match.group(1)
-    return marker[0] == fence_char and len(marker) >= fence_len
 
 
 def _split_sections(body: str) -> list[tuple[str, bool, str]]:
@@ -209,32 +300,44 @@ def _split_sections(body: str) -> list[tuple[str, bool, str]]:
         if fence_char is not None:
             current_lines.append(line)
             has_body_content = True
-            if _is_fence_close(line, fence_char, fence_len):
+            if is_fence_close(line, fence_char, fence_len):
                 fence_char = None
                 fence_len = 0
             continue
 
-        opened = _match_fence_open(line)
+        opened = match_fence_open(line)
         if opened is not None:
             fence_char, fence_len = opened
             current_lines.append(line)
             has_body_content = True
             continue
 
-        h2_match = _H2_RE.match(line)
+        # An H1 after an H2 closes the prior H2/H3 section rather than bleeding into it.
+        if h2 is not None:
+            h1_match = H1_RE.match(line)
+            if h1_match is not None:
+                flush()
+                h2 = None
+                h3 = None
+                current_heading = clean_heading(h1_match.group(1) or "") or "Overview"
+                current_is_intro = False
+                current_lines = []
+                continue
+
+        h2_match = H2_RE.match(line)
         if h2_match is not None:
             flush()
-            h2 = _clean_heading(h2_match.group(1))
+            h2 = clean_heading(h2_match.group(1) or "")
             h3 = None
             current_heading = h2
             current_is_intro = False
             current_lines = []
             continue
 
-        h3_match = _H3_RE.match(line)
+        h3_match = H3_RE.match(line)
         if h3_match is not None:
             flush()
-            h3 = _clean_heading(h3_match.group(1))
+            h3 = clean_heading(h3_match.group(1) or "")
             current_heading = f"{h2} > {h3}" if h2 else h3
             current_is_intro = False
             current_lines = []
@@ -268,13 +371,13 @@ def _parse_blocks(section_text: str) -> list[tuple[str, str]]:
     for line in section_text.split("\n"):
         if fence_char is not None:
             cur_lines.append(line)
-            if _is_fence_close(line, fence_char, fence_len):
+            if is_fence_close(line, fence_char, fence_len):
                 fence_char = None
                 fence_len = 0
                 flush_block()
             continue
 
-        opened = _match_fence_open(line)
+        opened = match_fence_open(line)
         if opened is not None:
             flush_block()
             fence_char, fence_len = opened
@@ -356,24 +459,31 @@ def _split_oversized_table(table_text: str, prefix_len: int, max_chars: int) -> 
         return [table_text]
 
     body_limit = max(max_chars - prefix_len - 1, 1)
-    # Allow up to +150 margin if header + a single row exceeds max_chars.
-    hard_limit = max(max_chars + _TABLE_MARGIN_CHARS - prefix_len - 1, body_limit)
+    header_len = sum(len(r) for r in header) + max(len(header), 0)
+    # Split extraordinarily wide single rows so chunks cannot grow unboundedly for ONNX.
+    row_hard_cap = max(max_chars + _TABLE_MARGIN_CHARS - prefix_len - 1, _SINGLE_ROW_SOFT_CAP)
+    row_piece_limit = max(row_hard_cap - header_len, 64)
 
     chunks: list[str] = []
     current = list(header)
     has_data = False
 
     for row in data_rows:
-        candidate = current + [row]
-        candidate_len = sum(len(r) for r in candidate) + max(len(candidate) - 1, 0)
-        effective_limit = body_limit if has_data else hard_limit
-        if has_data and candidate_len > effective_limit:
-            chunks.append("\n".join(current))
-            current = list(header) + [row]
-            has_data = True
-        else:
-            current = candidate
-            has_data = True
+        row_pieces = (
+            _split_long_line(row, row_piece_limit)
+            if header_len + len(row) > row_hard_cap
+            else [row]
+        )
+        for piece in row_pieces:
+            candidate = current + [piece]
+            candidate_len = sum(len(r) for r in candidate) + max(len(candidate) - 1, 0)
+            if has_data and candidate_len > body_limit:
+                chunks.append("\n".join(current))
+                current = list(header) + [piece]
+                has_data = True
+            else:
+                current = candidate
+                has_data = True
 
     if has_data:
         chunks.append("\n".join(current))

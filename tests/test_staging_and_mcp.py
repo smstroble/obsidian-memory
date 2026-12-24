@@ -707,5 +707,43 @@ def test_mcp_tool_annotations_schemas_and_error_resilience(tmp_path: Path) -> No
     assert "reindex error" in out_reindex.lower() and "offline" in out_reindex.lower()
 
 
+def test_h1_terminates_h2_section_and_preserves_crlf(tmp_path: Path) -> None:
+    settings = _make_settings(tmp_path)
+    assert settings.vault_root is not None
+    note_path = settings.vault_root / "Engineering" / "Sections.md"
+    note_path.parent.mkdir(parents=True, exist_ok=True)
+    note_path.write_bytes(
+        (
+            "---\r\ndomain: engineering\r\n---\r\n"
+            "# Chapter 1\r\n\r\n"
+            "## Target\r\nOld body.\r\n\r\n"
+            "# Chapter 2\r\nKeep chapter 2 intact.\r\n"
+        ).encode("utf-8")
+    )
+
+    tools = MemoryTools(
+        settings=settings,
+        indexer=VaultIndexer(settings=settings, embedder=FakeEmbedder()),
+    )
+    sec = tools.memory_read("Engineering/Sections.md", section="Target")
+    assert "Old body." in sec
+    assert "Chapter 2" not in sec
+
+    res = tools.memory_write_canonical(
+        "Engineering/Sections.md",
+        "New body.",
+        mode="replace_section",
+        section="Target",
+    )
+    assert "Updated Engineering/Sections.md" in res
+    raw_bytes = note_path.read_bytes()
+    assert b"\r\n" in raw_bytes
+    assert b"\n" not in raw_bytes.replace(b"\r\n", b"")
+    decoded = raw_bytes.decode("utf-8")
+    assert "New body." in decoded
+    assert "# Chapter 2\r\nKeep chapter 2 intact." in decoded
+
+
+
 
 

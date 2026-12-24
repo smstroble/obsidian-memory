@@ -66,3 +66,45 @@ class FastEmbedder:
             return np.empty((0, 0), dtype=np.float32)
         stacked = np.vstack(vectors).astype(np.float32, copy=False)
         return l2_normalize(stacked)
+
+    def embed_passages(self, texts: list[str]) -> np.ndarray:
+        """Compute L2-normalized float32 embeddings optimized for stored passages."""
+        if not texts:
+            return np.empty((0, 0), dtype=np.float32)
+
+        model = self._get_model()
+        fn = getattr(model, "passage_embed", model.embed)
+        vectors = list(fn(texts))
+        if not vectors:
+            return np.empty((0, 0), dtype=np.float32)
+        stacked = np.vstack(vectors).astype(np.float32, copy=False)
+        return l2_normalize(stacked)
+
+    def embed_query(self, query: str) -> np.ndarray:
+        """Compute an L2-normalized float32 embedding optimized for a retrieval query."""
+        if not query:
+            return np.empty((0, 0), dtype=np.float32)
+
+        model = self._get_model()
+        fn = getattr(model, "query_embed", model.embed)
+        vectors = list(fn([query]))
+        if not vectors:
+            return np.empty((0, 0), dtype=np.float32)
+        stacked = np.vstack(vectors).astype(np.float32, copy=False)
+        return l2_normalize(stacked)
+
+
+def embed_passages(embedder: Embedder, texts: list[str]) -> np.ndarray:
+    """Dispatch passage embedding to embedder.embed_passages if available, else embed."""
+    fn = getattr(embedder, "embed_passages", None)
+    if callable(fn):
+        return fn(texts)
+    return embedder.embed(texts)
+
+
+def embed_query(embedder: Embedder, query: str) -> np.ndarray:
+    """Dispatch query embedding to embedder.embed_query if available, else embed."""
+    fn = getattr(embedder, "embed_query", None)
+    if callable(fn):
+        return fn(query)
+    return embedder.embed([query])

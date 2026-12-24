@@ -7,14 +7,14 @@ import hashlib
 import re
 import sqlite3
 from dataclasses import dataclass
-from datetime import date, datetime, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
 
 from obsidian_memory.chunker import Chunk, NoteMeta, chunk_markdown
 from obsidian_memory.config import Settings
-from obsidian_memory.embeddings import Embedder, FastEmbedder
+from obsidian_memory.embeddings import Embedder, FastEmbedder, embed_passages, embed_query
 from obsidian_memory.locking import file_lock, vault_lock_path
 from obsidian_memory.redactor import redact_text
 from obsidian_memory.vault import (
@@ -26,14 +26,21 @@ from obsidian_memory.vault import (
 )
 
 _CONTROL_FILES = frozenset({"memory/vault index.md", "memory/review queue.md"})
-_FTS_TOKEN_RE = re.compile(r"[A-Za-z0-9_.:-]+")
+_FTS_TOKEN_RE = re.compile(r"[\w.:-]+", re.UNICODE)
 _RRF_K = 60
 _CANONICAL_BOOST = 1.15
 _CANDIDATE_POOL = 20
 _MAX_HIT_CHARS = 1800
+_MIN_VECTOR_SIM = 0.05
+_INDEX_SCHEMA_VERSION = "2"
 _CANONICAL_NOTE_TYPES = frozenset({"canonical", "core_profile", "reference"})
 
 _SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS index_meta (
+    key TEXT PRIMARY KEY,
+    value TEXT
+);
+
 CREATE TABLE IF NOT EXISTS files (
     rel_path TEXT PRIMARY KEY,
     mtime_ns INTEGER,
@@ -42,6 +49,7 @@ CREATE TABLE IF NOT EXISTS files (
     domain TEXT,
     status TEXT,
     summary TEXT,
+    tags TEXT DEFAULT '',
     updated TEXT
 );
 
@@ -100,7 +108,7 @@ class IndexStats:
 
 
 def _sanitize_fts_query(query: str) -> str | None:
-    """Convert raw user text into a safe FTS5 OR query without syntax errors."""
+    """Convert raw user text into a safe Unicode-aware FTS5 OR query without syntax errors."""
     tokens = _FTS_TOKEN_RE.findall(query)
     if not tokens:
         return None
@@ -115,10 +123,51 @@ def _format_review_alert(today_str: str, rel_path: str, kind: str, line_number: 
     )
 
 
+def _enrich_chunks_with_tags(meta: NoteMeta, chunks: list[Chunk]) -> list[Chunk]:
+    """Ensure frontmatter tags (and frontmatter-only notes) are searchable via FTS5 + vectors."""
+    non_empty = [c for c in chunks if c.text.strip()]
+    if not non_empty:
+        if meta.tags or meta.summary:
+            parts = [f"[{meta.title}]"]
+            if meta.summary:
+                parts.append(meta.summary)
+            if meta.tags:
+                parts.append("Tags: " + ", ".join(meta.tags))
+            return [
+                Chunk(
+                    rel_path=meta.rel_path,
+                    heading="Overview",
+                    chunk_index=0,
+                    text="\n".join(parts),
+                    meta=meta,
+                )
+            ]
+        return []
+
+    if meta.tags:
+        tag_line = "Tags: " + ", ".join(meta.tags)
+        first = non_empty[0]
+        if tag_line.lower() not in first.text.lower():
+            non_empty[0] = Chunk(
+                rel_path=first.rel_path,
+                heading=first.heading,
+                chunk_index=first.chunk_index,
+                text=f"{first.text}\n{tag_line}",
+                meta=first.meta,
+            )
+    return non_empty
+
+
 class VaultIndexer:
     """SQLite FTS5 + vector hybrid indexer and Vault Index maintainer."""
 
-    def __init__(self, settings: Settings, embedder: Embedder | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        embedder: Embedder | None = None,
+        *,
+        min_vector_similarity: float = _MIN_VECTOR_SIM,
+    ) -> None:
         self.settings = settings
         self.embedder: Embedder = (
             embedder
@@ -128,6 +177,7 @@ class VaultIndexer:
                 model_name=settings.embedding_model,
             )
         )
+        self.min_vector_similarity = min_vector_similarity
         self._schema_ready_path: Path | None = None
 
     def _require_vault_root(self) -> Path:
@@ -147,8 +197,25 @@ class VaultIndexer:
         if self._schema_ready_path != self.settings.db_path or not existed:
             conn.execute("PRAGMA journal_mode=WAL;")
             conn.executescript(_SCHEMA_SQL)
+            # Migrate older index.db files lacking files.tags.
+            cols = {row["name"] for row in conn.execute("PRAGMA table_info(files)")}
+            if "tags" not in cols:
+                conn.execute("ALTER TABLE files ADD COLUMN tags TEXT DEFAULT ''")
             self._schema_ready_path = self.settings.db_path
         return conn
+
+    def _read_index_meta(self, conn: sqlite3.Connection) -> dict[str, str]:
+        return {
+            str(row["key"]): str(row["value"])
+            for row in conn.execute("SELECT key, value FROM index_meta")
+        }
+
+    def _write_index_meta(self, conn: sqlite3.Connection, updates: dict[str, str]) -> None:
+        for key, value in updates.items():
+            conn.execute(
+                "INSERT OR REPLACE INTO index_meta (key, value) VALUES (?, ?)",
+                (key, value),
+            )
 
     def _delete_chunk_rows(self, conn: sqlite3.Connection, rel_path: str) -> None:
         rows = conn.execute(
@@ -183,8 +250,8 @@ class VaultIndexer:
         conn.execute(
             """
             INSERT OR REPLACE INTO files (
-                rel_path, mtime_ns, sha256, note_type, domain, status, summary, updated
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                rel_path, mtime_ns, sha256, note_type, domain, status, summary, tags, updated
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 rel_path,
@@ -194,6 +261,7 @@ class VaultIndexer:
                 meta.domain,
                 meta.status,
                 meta.summary,
+                ",".join(meta.tags),
                 meta.updated,
             ),
         )
@@ -253,7 +321,7 @@ class VaultIndexer:
                     "type": "review_queue",
                     "domain": "memory",
                     "status": "active",
-                    "updated": date.today(),
+                    "updated": datetime.now(timezone.utc).date(),
                 },
                 "\n# Review Queue\n\n",
             )
@@ -270,7 +338,7 @@ class VaultIndexer:
         vault_root = self._require_vault_root()
         resolved_root = vault_root.resolve()
         allowed_files = iter_allowed_markdown_files(vault_root)
-        today_str = date.today().isoformat()
+        today_str = datetime.now(timezone.utc).date().isoformat()
 
         indexed_files = 0
         skipped_files = 0
@@ -280,6 +348,14 @@ class VaultIndexer:
         seen_paths: set[str] = set()
 
         with contextlib.closing(self._connect()) as conn:
+            index_meta = self._read_index_meta(conn)
+            effective_full = full
+            if (
+                index_meta.get("schema_version") != _INDEX_SCHEMA_VERSION
+                or index_meta.get("embedding_model") != self.settings.embedding_model
+            ):
+                effective_full = True
+
             existing_files: dict[str, tuple[int, str]] = {
                 row["rel_path"]: (int(row["mtime_ns"]), str(row["sha256"]))
                 for row in conn.execute("SELECT rel_path, mtime_ns, sha256 FROM files")
@@ -288,6 +364,7 @@ class VaultIndexer:
                 (row["rel_path"], row["kind"])
                 for row in conn.execute("SELECT rel_path, kind FROM redaction_alerts")
             }
+            embedding_dim: int | None = None
 
             for file_path in allowed_files:
                 rel_path = file_path.relative_to(resolved_root).as_posix()
@@ -302,7 +379,7 @@ class VaultIndexer:
                 mtime_ns = stat.st_mtime_ns
                 prev = existing_files.get(rel_path)
 
-                if not full and prev is not None and prev[0] == mtime_ns:
+                if not effective_full and prev is not None and prev[0] == mtime_ns:
                     seen_paths.add(rel_path)
                     skipped_files += 1
                     continue
@@ -315,7 +392,7 @@ class VaultIndexer:
                 seen_paths.add(rel_path)
                 sha256 = hashlib.sha256(raw.encode("utf-8")).hexdigest()
 
-                if not full and prev is not None and prev[1] == sha256:
+                if not effective_full and prev is not None and prev[1] == sha256:
                     with conn:
                         conn.execute(
                             "UPDATE files SET mtime_ns = ? WHERE rel_path = ?",
@@ -349,10 +426,14 @@ class VaultIndexer:
                 mtime_iso = datetime.fromtimestamp(
                     stat.st_mtime, tz=timezone.utc
                 ).date().isoformat()
-                meta, chunks = chunk_markdown(rel_path, redacted_raw, mtime_iso=mtime_iso)
-                non_empty_chunks = [c for c in chunks if c.text.strip()]
+                meta, raw_chunks = chunk_markdown(rel_path, redacted_raw, mtime_iso=mtime_iso)
+                non_empty_chunks = _enrich_chunks_with_tags(meta, raw_chunks)
                 if non_empty_chunks:
-                    embeddings = self.embedder.embed([c.text for c in non_empty_chunks])
+                    embeddings = embed_passages(
+                        self.embedder, [c.text for c in non_empty_chunks]
+                    )
+                    if embeddings.ndim == 2 and embeddings.shape[1] > 0:
+                        embedding_dim = int(embeddings.shape[1])
                 else:
                     embeddings = np.empty((0, 0), dtype=np.float32)
 
@@ -376,6 +457,15 @@ class VaultIndexer:
                     for old_path in removed_paths:
                         self._delete_file_rows(conn, old_path)
                 deleted_files = len(removed_paths)
+
+            meta_updates = {
+                "schema_version": _INDEX_SCHEMA_VERSION,
+                "embedding_model": self.settings.embedding_model,
+            }
+            if embedding_dim is not None:
+                meta_updates["embedding_dim"] = str(embedding_dim)
+            with conn:
+                self._write_index_meta(conn, meta_updates)
 
             total_chunks = int(
                 conn.execute("SELECT COUNT(*) FROM chunks").fetchone()[0]
@@ -420,28 +510,30 @@ class VaultIndexer:
                 """
             ).fetchall()
 
-        today = date.today()
+        today = datetime.now(timezone.utc).date()
         lines: list[str] = ["# Vault Index", ""]
 
         domain_entries: dict[str, list[str]] = {}
         domain_order: list[str] = []
 
         def _ensure_domain(dom: str) -> list[str]:
-            if dom not in domain_entries:
-                domain_entries[dom] = []
-                domain_order.append(dom)
-            return domain_entries[dom]
+            normalized = dom.strip().lower() or "general"
+            if normalized not in domain_entries:
+                domain_entries[normalized] = []
+                domain_order.append(normalized)
+            return domain_entries[normalized]
 
         for row in canonical_rows:
             domain = str(row["domain"])
-            summary = str(row["summary"]).strip() or Path(str(row["rel_path"])).stem
+            raw_summary = " ".join(str(row["summary"]).splitlines()).strip()
+            summary = raw_summary or Path(str(row["rel_path"])).stem
             _ensure_domain(domain).append(
                 f"- `{row['rel_path']}` — {summary} *(updated {row['updated']})*"
             )
 
         ref_groups: dict[tuple[str, str], list[str]] = {}
         for row in ref_rows:
-            domain = str(row["domain"])
+            domain = str(row["domain"]).strip().lower() or "general"
             parent = Path(str(row["rel_path"])).parent.as_posix()
             folder_label = "./" if parent in ("", ".") else f"{parent}/"
             ref_groups.setdefault((domain, folder_label), []).append(str(row["updated"]))
@@ -487,6 +579,7 @@ class VaultIndexer:
         limit: int = 5,
         include_archived: bool = False,
         auto_sync: bool = True,
+        min_vector_similarity: float | None = None,
     ) -> list[SearchHit]:
         """Run hybrid FTS5 BM25 + cosine vector search fused with Reciprocal Rank Fusion."""
         if limit <= 0:
@@ -497,6 +590,13 @@ class VaultIndexer:
 
         if not query or not query.strip():
             return []
+
+        candidate_pool = max(_CANDIDATE_POOL, limit * 4)
+        sim_floor = (
+            self.min_vector_similarity
+            if min_vector_similarity is None
+            else min_vector_similarity
+        )
 
         clauses: list[str] = []
         params: list[str] = []
@@ -509,20 +609,14 @@ class VaultIndexer:
         where_sql = (" AND " + " AND ".join(clauses)) if clauses else ""
 
         with contextlib.closing(self._connect()) as conn:
-            eligible_rows = conn.execute(
-                f"""
-                SELECT c.id, c.rel_path, c.chunk_index, c.heading, c.domain,
-                       c.note_type, c.updated, c.text, c.embedding
-                FROM chunks c
-                WHERE 1 = 1 {where_sql}
-                """,
+            # Phase 1: fetch only lightweight (id, embedding) rows for vector scoring.
+            vec_rows = conn.execute(
+                f"SELECT c.id, c.embedding FROM chunks c WHERE 1 = 1 {where_sql}",
                 params,
             ).fetchall()
 
-            if not eligible_rows:
+            if not vec_rows:
                 return []
-
-            chunk_by_id = {int(row["id"]): row for row in eligible_rows}
 
             bm25_ranks: dict[int, int] = {}
             fts_query = _sanitize_fts_query(query)
@@ -536,38 +630,60 @@ class VaultIndexer:
                     ORDER BY bm25(chunks_fts) ASC
                     LIMIT ?
                     """,
-                    [fts_query, *params, _CANDIDATE_POOL],
+                    [fts_query, *params, candidate_pool],
                 ).fetchall()
                 for rank, row in enumerate(bm25_rows, start=1):
                     bm25_ranks[int(row["id"])] = rank
 
-        vec_ranks: dict[int, int] = {}
-        query_mat = self.embedder.embed([query])
-        if query_mat.size > 0:
-            q_vec = query_mat[0].astype(np.float32, copy=False)
-            valid_vecs: list[tuple[int, np.ndarray]] = []
-            for row in eligible_rows:
-                blob = row["embedding"]
-                if not blob:
-                    continue
-                vec = np.frombuffer(blob, dtype=np.float32)
-                if vec.shape == q_vec.shape:
-                    valid_vecs.append((int(row["id"]), vec))
+            vec_ranks: dict[int, int] = {}
+            query_mat = embed_query(self.embedder, query)
+            if query_mat.size > 0:
+                q_vec = query_mat[0].astype(np.float32, copy=False)
+                valid_vecs: list[tuple[int, np.ndarray]] = []
+                for row in vec_rows:
+                    blob = row["embedding"]
+                    if not blob:
+                        continue
+                    vec = np.frombuffer(blob, dtype=np.float32)
+                    if vec.shape == q_vec.shape:
+                        valid_vecs.append((int(row["id"]), vec))
 
-            if valid_vecs:
-                matrix = np.vstack([vec for _, vec in valid_vecs]).astype(
-                    np.float32, copy=False
-                )
-                sims = matrix @ q_vec
-                top_indices = np.argsort(-sims, kind="stable")[:_CANDIDATE_POOL]
-                for rank, idx in enumerate(top_indices, start=1):
-                    chunk_id = valid_vecs[int(idx)][0]
-                    vec_ranks[chunk_id] = rank
+                if valid_vecs:
+                    matrix = np.vstack([vec for _, vec in valid_vecs]).astype(
+                        np.float32, copy=False
+                    )
+                    sims = matrix @ q_vec
+                    top_indices = np.argsort(-sims, kind="stable")[:candidate_pool]
+                    rank = 1
+                    for idx in top_indices:
+                        if float(sims[int(idx)]) < sim_floor:
+                            continue
+                        chunk_id = valid_vecs[int(idx)][0]
+                        vec_ranks[chunk_id] = rank
+                        rank += 1
 
-        candidate_ids = set(bm25_ranks) | set(vec_ranks)
+            candidate_ids = sorted(set(bm25_ranks) | set(vec_ranks))
+            if not candidate_ids:
+                return []
+
+            # Phase 2: fetch full text & metadata only for matched candidate IDs.
+            placeholders = ", ".join("?" for _ in candidate_ids)
+            detail_rows = conn.execute(
+                f"""
+                SELECT c.id, c.rel_path, c.chunk_index, c.heading, c.domain,
+                       c.note_type, c.updated, c.text
+                FROM chunks c
+                WHERE c.id IN ({placeholders})
+                """,
+                candidate_ids,
+            ).fetchall()
+
+        chunk_by_id = {int(row["id"]): row for row in detail_rows}
         scored: list[tuple[float, str, int, sqlite3.Row]] = []
         for chunk_id in candidate_ids:
-            row = chunk_by_id[chunk_id]
+            row = chunk_by_id.get(chunk_id)
+            if row is None:
+                continue
             score = 0.0
             if chunk_id in bm25_ranks:
                 score += 1.0 / (_RRF_K + bm25_ranks[chunk_id])

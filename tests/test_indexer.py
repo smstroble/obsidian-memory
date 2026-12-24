@@ -7,7 +7,7 @@ import hashlib
 import os
 import re
 import sqlite3
-from datetime import date
+from datetime import datetime, timezone
 from pathlib import Path
 
 import numpy as np
@@ -311,7 +311,7 @@ class TestVaultIndexer:
         review_queue_path = settings.vault_root / "Memory" / "Review Queue.md"
         assert review_queue_path.exists()
         queue_text_1 = review_queue_path.read_text(encoding="utf-8")
-        today_str = date.today().isoformat()
+        today_str = datetime.now(timezone.utc).date().isoformat()
         assert f"**Secret Redacted** ({today_str})" in queue_text_1
         assert "`Engineering/Credentials.md`" in queue_text_1
         assert "secret_assignment detected (line 6)" in queue_text_1
@@ -421,7 +421,7 @@ class TestVaultIndexer:
         assert "type: vault_index" in content
         assert "domain: memory" in content
         assert "status: active" in content
-        assert f"updated: {date.today().isoformat()}" in content
+        assert f"updated: {datetime.now(timezone.utc).date().isoformat()}" in content
 
         assert "`Engineering/Kubernetes.md` — Staging Kubernetes cluster. *(updated 2026-05-10)*" in content
         assert "`Personal/Irrigation.md` — Backyard sprinkler schedule. *(updated 2026-05-11)*" in content
@@ -511,6 +511,87 @@ class TestVaultIndexer:
 
         assert stats.indexed_files == 1
         assert stats.total_chunks == 1
+
+    def test_unicode_fts_tags_indexing_similarity_floor_and_model_reindex(
+        self, tmp_path: Path
+    ) -> None:
+        settings = _make_settings(tmp_path)
+        assert settings.vault_root is not None
+        _write_note(
+            settings.vault_root,
+            "Engineering/Munich.md",
+            (
+                "---\n"
+                "domain: Engineering\n"
+                "tags:\n"
+                "  - kubernetes\n"
+                "  - edge-proxy\n"
+                "---\n"
+                "# Café München\n\n"
+                "Notes on résumé parsing and 日本語メモ support.\n"
+            ),
+        )
+        _write_note(
+            settings.vault_root,
+            "Engineering/StubTagged.md",
+            "---\ndomain: engineering\ntags: [canary-rollout]\nsummary: Canary rollout checklist.\n---\n",
+        )
+
+        indexer = VaultIndexer(settings=settings, embedder=FakeEmbedder())
+        indexer.sync(update_vault_index=True)
+
+        # 1. Unicode FTS5 matching
+        assert any(
+            h.rel_path == "Engineering/Munich.md"
+            for h in indexer.search("München café", auto_sync=False)
+        )
+        assert any(
+            h.rel_path == "Engineering/Munich.md"
+            for h in indexer.search("日本語メモ", auto_sync=False)
+        )
+
+        # 2. Frontmatter tags and frontmatter-only stub notes are searchable
+        assert any(
+            h.rel_path == "Engineering/Munich.md"
+            for h in indexer.search("kubernetes", auto_sync=False)
+        )
+        assert any(
+            h.rel_path == "Engineering/StubTagged.md"
+            for h in indexer.search("canary-rollout", auto_sync=False)
+        )
+
+        # 3. Case-insensitive domain coalescing in Vault Index.md (no duplicate headings)
+        vault_index = (settings.vault_root / "Memory" / "Vault Index.md").read_text(encoding="utf-8")
+        assert vault_index.lower().count("## engineering") == 1
+
+        # 4. Similarity floor suppresses orthogonal noise when BM25 misses
+        class ZeroVectorEmbedder:
+            def embed(self, texts: list[str]) -> np.ndarray:
+                arr = np.zeros((len(texts), 8), dtype=np.float32)
+                for idx, txt in enumerate(texts):
+                    arr[idx, 0 if "query" not in txt else 1] = 1.0
+                return arr
+
+        noisy_indexer = VaultIndexer(
+            settings=settings, embedder=ZeroVectorEmbedder(), min_vector_similarity=0.2
+        )
+        noisy_indexer.sync(full=True, update_vault_index=False)
+        assert noisy_indexer.search("zzquery_completely_unrelated", auto_sync=False) == []
+
+        # 5. Changing embedding_model in settings auto-triggers full reindex
+        switched_settings = Settings(
+            vault_root=settings.vault_root,
+            data_dir=settings.data_dir,
+            db_path=settings.db_path,
+            state_path=settings.state_path,
+            model_cache_dir=settings.model_cache_dir,
+            embedding_model="custom/model-v2",
+        )
+        switched_indexer = VaultIndexer(settings=switched_settings, embedder=FakeEmbedder())
+        rebuild_stats = switched_indexer.sync(full=False, update_vault_index=False)
+        assert rebuild_stats.indexed_files == 2
+        assert rebuild_stats.skipped_files == 0
+
 
 
 
