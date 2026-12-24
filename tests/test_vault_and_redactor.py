@@ -165,6 +165,56 @@ class TestConfig:
         assert isolated.data_dir == empty_data
         assert isolated.vault_root is None
 
+    def test_load_settings_falls_back_when_plugin_data_dir_has_no_config(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.delenv("OBSIDIAN_VAULT_PATH", raising=False)
+        monkeypatch.delenv("OBSIDIAN_MEMORY_DATA_DIR", raising=False)
+        monkeypatch.delenv("OBSIDIAN_MEMORY_CONFIG", raising=False)
+        monkeypatch.delenv("PLUGIN_ROOT", raising=False)
+
+        fake_home = tmp_path / "home"
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        # Setup wrote default config.json, while Antigravity injects an empty PLUGIN_DATA dir
+        default_data = fake_home / ".gemini" / "antigravity" / "obsidian-memory"
+        default_data.mkdir(parents=True)
+        vault_dir = tmp_path / "ObsidianVault"
+        (default_data / "config.json").write_text(
+            json.dumps({"vault_path": str(vault_dir), "max_session_chars": 15}),
+            encoding="utf-8",
+        )
+
+        empty_plugin_data = tmp_path / "empty_plugin_data"
+        empty_plugin_data.mkdir()
+        monkeypatch.setenv("PLUGIN_DATA", str(empty_plugin_data))
+
+        settings = config.load_settings()
+        assert settings.vault_root == vault_dir
+        assert settings.data_dir == default_data
+        assert settings.state_path == default_data / "state.json"
+        # Tiny max_session_chars is clamped up to MIN_SESSION_CHARS
+        assert settings.max_session_chars == config.MIN_SESSION_CHARS
+
+        # Custom --data-dir via config.local.json also wins over empty PLUGIN_DATA
+        custom_data = tmp_path / "custom_data"
+        custom_data.mkdir()
+        custom_vault = tmp_path / "CustomVault"
+        (custom_data / "config.json").write_text(
+            json.dumps({"vault_path": str(custom_vault)}),
+            encoding="utf-8",
+        )
+        plugin_root = tmp_path / "plugin"
+        plugin_root.mkdir()
+        (plugin_root / "config.local.json").write_text(
+            json.dumps({"data_dir": str(custom_data)}),
+            encoding="utf-8",
+        )
+        settings_local = config.load_settings(plugin_root=plugin_root)
+        assert settings_local.vault_root == custom_vault
+        assert settings_local.data_dir == custom_data
+
+
 
 class TestVaultPathGuard:
     def test_resolve_allowed_path(self, tmp_path: Path) -> None:

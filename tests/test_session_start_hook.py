@@ -507,15 +507,27 @@ def test_session_start_staging_cannot_starve_core_profile_and_tiny_budget_never_
     assert "Manual human scratch bullet" not in msg
     assert "8 pending staging item(s)" in msg
 
-    # Tiny max_session_chars must still strictly obey len(msg) <= max_session_chars
+    # Config clamps tiny max_session_chars to MIN_SESSION_CHARS, while build_session_context
+    # strictly obeys any direct tiny cap without overflowing.
     (data_dir / "config.json").write_text(
         json.dumps({"vault_path": str(vault_root), "max_session_chars": 15}),
         encoding="utf-8",
     )
-    proc_tiny, _ = _run_hook(vault_root, data_dir)
-    assert proc_tiny.returncode == 0
-    tiny_msg = json.loads(proc_tiny.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
-    assert len(tiny_msg) <= 15
+    proc_clamped, _ = _run_hook(vault_root, data_dir)
+    assert proc_clamped.returncode == 0
+    clamped_msg = json.loads(proc_clamped.stdout)["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert len(clamped_msg) <= 256
+
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("ss_budget", HOOK_SCRIPT)
+    assert spec is not None and spec.loader is not None
+    ss_mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ss_mod)
+    tiny_direct = ss_mod.build_session_context(
+        vault_root, data_dir / "state.json", max_session_chars=15
+    )
+    assert len(tiny_direct) <= 15
 
 
 def test_session_start_ignores_manual_only_bullets_and_fails_open_on_error(

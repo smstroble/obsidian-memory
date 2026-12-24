@@ -176,3 +176,51 @@ def test_setup_preserves_custom_config_keys_and_syncs_local_pointer(
     assert not local_pointer.exists()
     default_cfg = json.loads((default_data / "config.json").read_text(encoding="utf-8"))
     assert default_cfg["vault_path"] == str(vault_dir.resolve())
+
+
+def test_hooks_config_quotes_shell_metacharacters_and_uses_safe_windows_command(
+    tmp_path: Path,
+) -> None:
+    import shlex
+
+    setup = _load_setup_module()
+    tricky_root = tmp_path / "my $tricky `dir` name" / "obsidian-memory"
+
+    unix_hooks = setup.build_hooks_config(tricky_root, is_windows=False)
+    unix_cmd = unix_hooks["obsidian-memory-session-start"]["SessionStart"][0]["command"]
+    tokens = shlex.split(unix_cmd)
+    assert tokens == [(tricky_root / ".venv" / "bin" / "python").as_posix(), "./hooks/session_start.py"]
+
+    win_hooks = setup.build_hooks_config(tricky_root, is_windows=True)
+    win_cmd = win_hooks["obsidian-memory-session-start"]["SessionStart"][0]["command"]
+    assert win_cmd == r".\.venv\Scripts\python.exe .\hooks\session_start.py"
+
+
+def test_setup_validates_iana_timezone(tmp_path: Path, monkeypatch) -> None:
+    import pytest
+
+    setup = _load_setup_module()
+    with pytest.raises(ValueError):
+        setup.validate_timezone("Not/A_Real_Zone")
+    with pytest.raises(ValueError):
+        setup.validate_timezone("UTC 0 * * *")
+
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    monkeypatch.setattr(setup, "REPO_ROOT", fake_repo)
+
+    rc = setup.main(
+        [
+            "--vault",
+            str(vault_dir),
+            "--skip-venv",
+            "--skip-index",
+            "--install-automation",
+            "--timezone",
+            "UTC; rm -rf /",
+        ]
+    )
+    assert rc == 1
+

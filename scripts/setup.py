@@ -9,14 +9,44 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
+import zoneinfo
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "obsidian-memory"
 DEFAULT_CONFIG_DIR = Path.home() / ".gemini" / "config"
+_IANA_TZ_FALLBACK_RE = re.compile(
+    r"^(?:UTC|Etc/[A-Za-z0-9_+-]+|[A-Za-z_]+(?:/[A-Za-z0-9_+-]+){1,2})$"
+)
+
+
+def validate_timezone(timezone_name: str) -> str:
+    """Validate an IANA timezone name for CRON_TZ usage."""
+    if not isinstance(timezone_name, str) or not timezone_name.strip():
+        raise ValueError("Timezone must be a non-empty IANA timezone name (e.g. 'UTC' or 'America/Denver').")
+    cleaned = timezone_name.strip()
+    if any(ch.isspace() for ch in cleaned) or any(ord(ch) < 32 for ch in cleaned):
+        raise ValueError(f"Invalid timezone {timezone_name!r}: must not contain whitespace or control characters.")
+
+    available = zoneinfo.available_timezones()
+    if available:
+        try:
+            zoneinfo.ZoneInfo(cleaned)
+        except (zoneinfo.ZoneInfoNotFoundError, ValueError) as exc:
+            raise ValueError(
+                f"Unknown IANA timezone {cleaned!r}; example valid values: 'UTC', 'America/Denver'."
+            ) from exc
+    elif not _IANA_TZ_FALLBACK_RE.fullmatch(cleaned):
+        raise ValueError(
+            f"Invalid IANA timezone format {cleaned!r}; example valid values: 'UTC', 'America/Denver'."
+        )
+    return cleaned
 
 
 def venv_python_path(plugin_root: Path, *, is_windows: bool | None = None) -> Path:
@@ -56,14 +86,21 @@ def build_hooks_config(
     *,
     is_windows: bool | None = None,
 ) -> dict:
-    """Build an OS-native Antigravity hooks.json payload."""
-    py_exe = venv_python_path(plugin_root, is_windows=is_windows)
+    """Build an OS-native Antigravity hooks.json payload with safe shell quoting."""
+    win = (os.name == "nt") if is_windows is None else is_windows
+    if win:
+        # Antigravity executes hooks with CWD set to the plugin root; a relative
+        # Windows path avoids cmd.exe quoting and %VAR% expansion issues.
+        command = r".\.venv\Scripts\python.exe .\hooks\session_start.py"
+    else:
+        py_exe = venv_python_path(plugin_root, is_windows=False)
+        command = f"{shlex.quote(py_exe.as_posix())} ./hooks/session_start.py"
     return {
         "obsidian-memory-session-start": {
             "SessionStart": [
                 {
                     "type": "command",
-                    "command": f'"{py_exe.as_posix()}" ./hooks/session_start.py',
+                    "command": command,
                     "timeout": 10,
                 }
             ]
@@ -78,13 +115,14 @@ def build_automation_sidecar(
     hour: int = 2,
 ) -> dict:
     """Build a scheduled automation sidecar.json for nightly memory consolidation."""
+    validated_tz = validate_timezone(timezone_name)
     skill_path = (
         plugin_root / "skills" / "memory-consolidation" / "SKILL.md"
     ).as_posix()
     return {
         "builtin": "schedule",
         "args": [
-            f"CRON_TZ={timezone_name} 0 {hour} * * *",
+            f"CRON_TZ={validated_tz} 0 {hour} * * *",
             "agentapi",
             "new-conversation",
             "--",
@@ -100,7 +138,7 @@ def build_automation_sidecar(
         "restart_policy": "always",
         "display_name": "Nightly Memory Consolidation",
         "description": (
-            f"Every night at {hour:02d}:00 ({timezone_name}), reconciles staged "
+            f"Every night at {hour:02d}:00 ({validated_tz}), reconciles staged "
             "agent learnings into canonical Obsidian notes and refreshes the "
             "hybrid RAG index."
         ),
@@ -130,8 +168,27 @@ def read_json(path: Path) -> dict:
 
 
 def write_json(path: Path, payload: dict) -> None:
+    """Atomically write a JSON object to path."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    content = json.dumps(payload, indent=2) + "\n"
+    tmp_fd, tmp_name = tempfile.mkstemp(
+        dir=path.parent,
+        prefix=f".{path.name}.",
+        suffix=".tmp",
+    )
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(tmp_fd, "w", encoding="utf-8", newline="") as handle:
+            handle.write(content)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(tmp_path, path)
+    finally:
+        if tmp_path.exists():
+            try:
+                tmp_path.unlink()
+            except OSError:
+                pass
 
 
 def merge_json_config(path: Path, updates: dict) -> dict:
@@ -286,6 +343,13 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     args = parse_args(argv)
+    if args.install_automation:
+        try:
+            args.timezone = validate_timezone(args.timezone)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
     plugin_root = REPO_ROOT.resolve()
     data_dir = (
         Path(args.data_dir).expanduser().resolve()
