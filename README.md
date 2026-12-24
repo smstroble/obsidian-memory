@@ -1,6 +1,12 @@
-# obsidian-memory
+<p align="center">
+  <img src="assets/logo.png" alt="obsidian-memory logo" width="140" />
+</p>
 
-A local-first, human-editable persistent memory subsystem for **Antigravity**, backed by your **Obsidian vault**.
+<h1 align="center">obsidian-memory</h1>
+
+<p align="center">
+  A local-first, human-editable persistent memory subsystem for <strong>Antigravity</strong>, backed by your <strong>Obsidian vault</strong>.
+</p>
 
 Instead of hiding agent memory inside opaque databases or cloud stores, `obsidian-memory` uses plain Markdown notes in your Obsidian vault as the source of truth—paired with a fast local hybrid search index (SQLite FTS5 + ONNX embeddings), a lightweight `SessionStart` context hook, automatic secret redaction, and safe nightly consolidation.
 

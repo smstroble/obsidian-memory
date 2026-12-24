@@ -3,6 +3,7 @@
   "displayName": "Obsidian Memory",
   "version": "0.1.0",
   "description": "Local-first persistent memory subsystem backed by your Obsidian vault with hybrid FTS5 + ONNX vector search, SessionStart context injection, secret redaction, and safe nightly consolidation.",
+  "logo": "assets/logo.png",
   "author": {
     "name": "wester911",
     "url": "https://github.com/wester911"
