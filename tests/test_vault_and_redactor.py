@@ -109,6 +109,62 @@ class TestConfig:
         assert settings.state_path == custom_data / "state.json"
         assert settings.model_cache_dir == custom_data / "models"
 
+    def test_load_settings_follows_config_local_data_dir_pointer(
+        self, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+    ) -> None:
+        monkeypatch.delenv("OBSIDIAN_VAULT_PATH", raising=False)
+        monkeypatch.delenv("OBSIDIAN_MEMORY_DATA_DIR", raising=False)
+        monkeypatch.delenv("OBSIDIAN_MEMORY_CONFIG", raising=False)
+        monkeypatch.delenv("PLUGIN_DATA", raising=False)
+        monkeypatch.delenv("PLUGIN_ROOT", raising=False)
+
+        fake_home = tmp_path / "home"
+        monkeypatch.setattr(Path, "home", classmethod(lambda cls: fake_home))
+
+        # Populate a stale default config.json to prove config.local.json overrides it
+        default_data = fake_home / ".gemini" / "antigravity" / "obsidian-memory"
+        default_data.mkdir(parents=True)
+        (default_data / "config.json").write_text(
+            json.dumps({"vault_path": str(tmp_path / "old_vault")}),
+            encoding="utf-8",
+        )
+
+        custom_data = tmp_path / "custom_data"
+        custom_data.mkdir()
+        custom_vault = tmp_path / "custom_vault"
+        (custom_data / "config.json").write_text(
+            json.dumps(
+                {
+                    "vault_path": str(custom_vault),
+                    "max_session_chars": 4200,
+                    "stale_hours": 12,
+                }
+            ),
+            encoding="utf-8",
+        )
+
+        plugin_root = tmp_path / "plugin"
+        plugin_root.mkdir()
+        (plugin_root / "config.local.json").write_text(
+            json.dumps({"data_dir": str(custom_data)}),
+            encoding="utf-8",
+        )
+
+        settings = config.load_settings(plugin_root=plugin_root)
+        assert settings.data_dir == custom_data
+        assert settings.vault_root == custom_vault
+        assert settings.state_path == custom_data / "state.json"
+        assert settings.max_session_chars == 4200
+        assert settings.stale_hours == 12
+
+        # Explicit OBSIDIAN_MEMORY_DATA_DIR must stay isolated from config.local.json
+        empty_data = tmp_path / "empty_data"
+        empty_data.mkdir()
+        monkeypatch.setenv("OBSIDIAN_MEMORY_DATA_DIR", str(empty_data))
+        isolated = config.load_settings(plugin_root=plugin_root)
+        assert isolated.data_dir == empty_data
+        assert isolated.vault_root is None
+
 
 class TestVaultPathGuard:
     def test_resolve_allowed_path(self, tmp_path: Path) -> None:

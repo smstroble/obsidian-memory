@@ -59,48 +59,58 @@ def _positive_int(value: Any, default: int) -> int:
     return default
 
 
-def _load_file_config(data_dir: Path) -> dict[str, Any]:
-    """Load optional JSON config from OBSIDIAN_MEMORY_CONFIG, data_dir, or plugin root."""
-    explicit = _non_empty_str(os.environ.get("OBSIDIAN_MEMORY_CONFIG"))
-    if explicit:
-        return _read_config_file(Path(explicit).expanduser())
-
-    data_cfg = _read_config_file(data_dir / CONFIG_FILENAME)
-    if data_cfg:
-        return data_cfg
-
-    plugin_root = _non_empty_str(os.environ.get("PLUGIN_ROOT"))
-    if plugin_root:
-        local_cfg = _read_config_file(Path(plugin_root).expanduser() / "config.local.json")
-        if local_cfg:
-            return local_cfg
-
-    return {}
-
-
-def load_settings() -> Settings:
+def load_settings(*, plugin_root: Path | None = None) -> Settings:
     """Load plugin settings from environment variables, config.json, or defaults.
 
     Resolution order:
-    - data_dir: OBSIDIAN_MEMORY_DATA_DIR -> PLUGIN_DATA -> config file -> default_data_dir()
+    - explicit config file: OBSIDIAN_MEMORY_CONFIG
+    - data_dir: OBSIDIAN_MEMORY_DATA_DIR -> PLUGIN_DATA -> config file ("data_dir") -> default_data_dir()
     - vault_root: OBSIDIAN_VAULT_PATH -> config file ("vault_path") -> None
     """
+    explicit_cfg_env = _non_empty_str(os.environ.get("OBSIDIAN_MEMORY_CONFIG"))
     data_env = _non_empty_str(os.environ.get("OBSIDIAN_MEMORY_DATA_DIR"))
     plugin_data_env = _non_empty_str(os.environ.get("PLUGIN_DATA"))
 
+    resolved_plugin_root = plugin_root
+    if resolved_plugin_root is None:
+        plugin_root_env = _non_empty_str(os.environ.get("PLUGIN_ROOT"))
+        if plugin_root_env:
+            resolved_plugin_root = Path(plugin_root_env).expanduser()
+
+    local_cfg: dict[str, Any] = {}
+    if (
+        not explicit_cfg_env
+        and not data_env
+        and not plugin_data_env
+        and resolved_plugin_root is not None
+    ):
+        local_cfg = _read_config_file(resolved_plugin_root / "config.local.json")
+
+    local_data_dir = _non_empty_str(local_cfg.get("data_dir"))
     if data_env:
         data_dir = Path(data_env).expanduser()
     elif plugin_data_env:
         data_dir = Path(plugin_data_env).expanduser()
+    elif local_data_dir:
+        data_dir = Path(local_data_dir).expanduser()
     else:
         data_dir = default_data_dir()
 
-    file_cfg = _load_file_config(data_dir)
+    if explicit_cfg_env:
+        file_cfg = _read_config_file(Path(explicit_cfg_env).expanduser())
+    else:
+        data_cfg = _read_config_file(data_dir / CONFIG_FILENAME)
+        file_cfg = {**local_cfg, **data_cfg} if local_cfg else data_cfg
 
     if not data_env and not plugin_data_env:
         cfg_data_dir = _non_empty_str(file_cfg.get("data_dir"))
         if cfg_data_dir:
-            data_dir = Path(cfg_data_dir).expanduser()
+            redirected = Path(cfg_data_dir).expanduser()
+            if redirected != data_dir:
+                data_dir = redirected
+                if not explicit_cfg_env:
+                    extra_cfg = _read_config_file(data_dir / CONFIG_FILENAME)
+                    file_cfg = {**file_cfg, **extra_cfg}
 
     vault_env = _non_empty_str(os.environ.get("OBSIDIAN_VAULT_PATH"))
     cfg_vault = _non_empty_str(file_cfg.get("vault_path"))

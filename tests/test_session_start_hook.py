@@ -279,6 +279,73 @@ def test_session_start_returns_empty_json_when_vault_offline_or_unconfigured(
     assert json.loads(proc_unconfigured.stdout) == {}
 
 
+def test_session_start_resolves_custom_data_dir_via_config_local_json(
+    tmp_path: Path,
+) -> None:
+    fake_plugin = tmp_path / "plugin"
+    (fake_plugin / "hooks").mkdir(parents=True)
+    copied_hook = fake_plugin / "hooks" / "session_start.py"
+    copied_hook.write_text(HOOK_SCRIPT.read_text(encoding="utf-8"), encoding="utf-8")
+
+    vault_root = tmp_path / "custom_vault"
+    vault_root.mkdir()
+    _write_note(
+        vault_root,
+        "Memory/Core Profile.md",
+        "# Core Profile\n\nLoaded via custom data dir pointer.\n",
+    )
+    _write_note(
+        vault_root,
+        "Memory/Staging/2026-12-05.md",
+        "- **dev/fact** (Dev/Note.md): Pending item for freshness check.\n",
+    )
+
+    custom_data = tmp_path / "custom_data"
+    custom_data.mkdir()
+    (custom_data / "config.json").write_text(
+        json.dumps({"vault_path": str(vault_root)}),
+        encoding="utf-8",
+    )
+    fresh_ts = (datetime.now(timezone.utc) - timedelta(hours=1)).isoformat()
+    (custom_data / "state.json").write_text(
+        json.dumps({"last_consolidation_at": fresh_ts}),
+        encoding="utf-8",
+    )
+    (fake_plugin / "config.local.json").write_text(
+        json.dumps({"data_dir": str(custom_data)}),
+        encoding="utf-8",
+    )
+
+    env = os.environ.copy()
+    for var in (
+        "OBSIDIAN_VAULT_PATH",
+        "OBSIDIAN_MEMORY_DATA_DIR",
+        "OBSIDIAN_MEMORY_CONFIG",
+        "PLUGIN_DATA",
+        "PLUGIN_ROOT",
+    ):
+        env.pop(var, None)
+    env["PYTHONPATH"] = str(REPO_ROOT / "src")
+
+    proc = subprocess.run(
+        [sys.executable, str(copied_hook)],
+        input="{}",
+        capture_output=True,
+        text=True,
+        encoding="utf-8",
+        env=env,
+        cwd=str(fake_plugin),
+        timeout=10,
+    )
+    assert proc.returncode == 0, f"stderr: {proc.stderr}"
+    payload = json.loads(proc.stdout)
+    msg = payload["injectSteps"][0]["systemMessage"]["systemMessage"]
+    assert "Loaded via custom data dir pointer." in msg
+    assert "Pending item for freshness check." in msg
+    # Fresh state.json in custom_data suppresses staleness alert
+    assert "consolidat" not in msg.lower()
+
+
 def test_session_start_never_imports_ml_libraries(tmp_path: Path) -> None:
     assert HOOK_SCRIPT.is_file(), f"Missing hook script: {HOOK_SCRIPT}"
 

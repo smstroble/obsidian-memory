@@ -9,7 +9,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 # Allow running directly from the plugin repo even if not installed in editable mode.
-_SRC_DIR = str(Path(__file__).resolve().parent.parent / "src")
+_PLUGIN_ROOT = Path(__file__).resolve().parent.parent
+_SRC_DIR = str(_PLUGIN_ROOT / "src")
 if _SRC_DIR not in sys.path:
     sys.path.insert(0, _SRC_DIR)
 
@@ -295,7 +296,7 @@ def build_session_context(
 def main() -> int:
     """SessionStart hook entrypoint."""
     _read_stdin_safely()
-    settings = load_settings()
+    settings = load_settings(plugin_root=_PLUGIN_ROOT)
 
     if settings.vault_root is None:
         print("{}")

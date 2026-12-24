@@ -106,3 +106,73 @@ def test_setup_main_writes_configs_without_venv(tmp_path: Path, monkeypatch) -> 
     assert (fake_repo / "mcp_config.json").is_file()
     assert (fake_repo / "hooks.json").is_file()
     assert (vault_dir / "Memory" / "Core Profile.md").is_file()
+
+
+def test_setup_preserves_custom_config_keys_and_syncs_local_pointer(
+    tmp_path: Path, monkeypatch
+) -> None:
+    setup = _load_setup_module()
+    fake_repo = tmp_path / "repo"
+    fake_repo.mkdir()
+    vault_dir = tmp_path / "vault"
+    vault_dir.mkdir()
+    default_data = tmp_path / "default_data"
+    custom_data = tmp_path / "custom_data"
+    custom_data.mkdir()
+
+    # Pre-populate custom tuning keys in config.json
+    (custom_data / "config.json").write_text(
+        json.dumps(
+            {
+                "vault_path": "/stale/vault",
+                "embedding_model": "custom/model-v1",
+                "max_session_chars": 4800,
+                "stale_hours": 12,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    monkeypatch.setattr(setup, "REPO_ROOT", fake_repo)
+    monkeypatch.setattr(setup, "DEFAULT_DATA_DIR", default_data)
+
+    # 1. Custom --data-dir merges config.json and writes config.local.json pointer
+    rc = setup.main(
+        [
+            "--vault",
+            str(vault_dir),
+            "--data-dir",
+            str(custom_data),
+            "--skip-venv",
+            "--skip-index",
+        ]
+    )
+    assert rc == 0
+
+    cfg = json.loads((custom_data / "config.json").read_text(encoding="utf-8"))
+    assert cfg == {
+        "vault_path": str(vault_dir.resolve()),
+        "embedding_model": "custom/model-v1",
+        "max_session_chars": 4800,
+        "stale_hours": 12,
+    }
+
+    local_pointer = fake_repo / "config.local.json"
+    assert local_pointer.is_file()
+    assert json.loads(local_pointer.read_text(encoding="utf-8")) == {
+        "data_dir": str(custom_data.resolve())
+    }
+
+    # 2. Switching back to default data dir clears stale config.local.json pointer
+    rc2 = setup.main(
+        [
+            "--vault",
+            str(vault_dir),
+            "--skip-venv",
+            "--skip-index",
+        ]
+    )
+    assert rc2 == 0
+    assert not local_pointer.exists()
+    default_cfg = json.loads((default_data / "config.json").read_text(encoding="utf-8"))
+    assert default_cfg["vault_path"] == str(vault_dir.resolve())

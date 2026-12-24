@@ -117,9 +117,54 @@ def build_automation_sidecar(
     }
 
 
+def read_json(path: Path) -> dict:
+    """Read a JSON object from path, returning {} if missing, unreadable, or non-dict."""
+    if not path.is_file():
+        return {}
+    try:
+        parsed = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {}
+    return parsed if isinstance(parsed, dict) else {}
+
+
 def write_json(path: Path, payload: dict) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+
+
+def merge_json_config(path: Path, updates: dict) -> dict:
+    """Merge updates into an existing JSON config file, preserving unrelated keys."""
+    merged = read_json(path)
+    merged.update(updates)
+    write_json(path, merged)
+    return merged
+
+
+def sync_local_data_dir_pointer(
+    plugin_root: Path,
+    data_dir: Path,
+    *,
+    default_data_dir: Path | None = None,
+) -> Path | None:
+    """Keep plugin_root/config.local.json pointing at a custom data_dir for SessionStart."""
+    default_dir = (default_data_dir or DEFAULT_DATA_DIR).resolve()
+    resolved_data = data_dir.resolve()
+    local_cfg_path = plugin_root / "config.local.json"
+
+    if resolved_data != default_dir:
+        merge_json_config(local_cfg_path, {"data_dir": str(resolved_data)})
+        return local_cfg_path
+
+    if local_cfg_path.is_file():
+        existing = read_json(local_cfg_path)
+        if "data_dir" in existing:
+            existing.pop("data_dir", None)
+            if existing:
+                write_json(local_cfg_path, existing)
+            else:
+                local_cfg_path.unlink()
+    return None
 
 
 def init_vault_templates(vault_root: Path, templates_dir: Path) -> list[Path]:
@@ -276,8 +321,12 @@ def main(argv: list[str] | None = None) -> int:
         py_exe = _ensure_venv(plugin_root, install_dev=args.dev)
 
     config_path = data_dir / "config.json"
-    write_json(config_path, {"vault_path": str(vault_path)})
+    merge_json_config(config_path, {"vault_path": str(vault_path)})
     print(f"Wrote {config_path}")
+
+    local_pointer = sync_local_data_dir_pointer(plugin_root, data_dir)
+    if local_pointer is not None:
+        print(f"Wrote {local_pointer} (SessionStart hook pointer for custom --data-dir)")
 
     mcp_path = plugin_root / "mcp_config.json"
     write_json(mcp_path, build_mcp_config(plugin_root, vault_path, data_dir))
